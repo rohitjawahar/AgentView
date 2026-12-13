@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@astryxdesign/cli": "^0.7.23",
     "@astryxdesign/core": "^0.7.23",
     "@astryxdesign/theme-neutral": "^0.7.23",
     "@stylexjs/stylex": "^0.19.2",
@@ -19,6 +18,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "^0.7.23",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

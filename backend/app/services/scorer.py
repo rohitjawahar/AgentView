@@ -2,130 +2,79 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from dataclasses import dataclass
 
 from app.services.standards import StandardsAuditResult
 
-VISUAL_WEIGHT = 0.50
-COMPREHENSION_WEIGHT = 0.50
+
+@dataclass
+class ComprehensionBreakdown:
+    llms_txt_score: int
+    json_ld_score: int
+    semantic_headings_score: int
+    product_facts_score: int
+    total: int
 
 
-class ComprehensionBreakdown(BaseModel):
-    """Point breakdown (0-100) for the Product Fact Extraction / Comprehension score."""
-
-    llms_txt_score: int = Field(ge=0, le=25)
-    json_ld_score: int = Field(ge=0, le=25)
-    semantic_headings_score: int = Field(ge=0, le=25)
-    product_facts_score: int = Field(ge=0, le=25)
-    total: int = Field(ge=0, le=100)
-
-
-class AuditScoreSummary(BaseModel):
-    """Final 0-100 scores for an AgentView audit."""
-
-    visual_score: int = Field(ge=0, le=100)
-    comprehension_score: int = Field(ge=0, le=100)
-    overall_score: int = Field(ge=0, le=100)
+@dataclass
+class AuditScoreSummary:
+    visual_score: int
+    comprehension_score: int
+    overall_score: int
     comprehension_breakdown: ComprehensionBreakdown
 
 
-def _clamp_score(value: float) -> int:
-    return max(0, min(100, int(round(value))))
-
-
 def compute_comprehension_score(standards: StandardsAuditResult) -> ComprehensionBreakdown:
-    """Calculate the 0-100 comprehension score across 4 equal 25-point pillars.
-
-    Pillars:
-      1. /llms.txt readiness (25 pts)
-      2. JSON-LD & OpenGraph structured metadata (25 pts)
-      3. Semantic heading hierarchy & AI crawler access (25 pts)
-      4. Extractable product, feature, and pricing facts (25 pts)
-    """
-    # 1. /llms.txt (25 pts)
-    llms_pts = 0
-    if standards.llms_txt.exists:
-        llms_pts += 10
-        if standards.llms_txt.has_h1_title:
-            llms_pts += 5
-        if standards.llms_txt.has_blockquote_summary:
-            llms_pts += 5
-        if standards.llms_txt.has_h2_link_sections:
-            llms_pts += 5
-
-    # 2. JSON-LD structured data + OpenGraph fallback (25 pts)
-    json_ld_pts = 0
-    valid_blocks = max(0, standards.json_ld.raw_blocks_count - standards.json_ld.invalid_blocks_count)
-    if valid_blocks > 0:
-        json_ld_pts += 5
-    if standards.json_ld.has_product or standards.json_ld.has_software_application:
-        json_ld_pts += 10
-    if standards.json_ld.has_offer:
-        json_ld_pts += 5
-    if standards.json_ld.has_organization or (
-        bool(standards.open_graph.og_title) and bool(standards.open_graph.og_description)
-    ):
-        json_ld_pts += 5
-
-    # 3. Semantic headings + AI crawler robots.txt access (25 pts)
-    headings_pts = 0
-    if standards.headings.has_single_h1:
-        headings_pts += 10
-    elif standards.headings.h1_count > 1:
-        headings_pts += 5
-
-    if standards.headings.has_h2_sections:
-        headings_pts += 7
-        if standards.headings.h1_precedes_h2:
-            headings_pts += 3
-
-    total_ai_agents = len(standards.robots_ai.agent_rules)
-    if total_ai_agents > 0:
-        allowed_ratio = len(standards.robots_ai.allowed_agents) / total_ai_agents
-        headings_pts += int(round(5 * allowed_ratio))
-    else:
-        headings_pts += 5
-
-    # 4. Extractable product, feature, and pricing facts (25 pts)
-    facts_pts = 0
-    if standards.facts.product_name:
-        facts_pts += 4
-    if standards.facts.description:
-        facts_pts += 4
-    if standards.facts.pricing_signals or standards.facts.price:
-        facts_pts += 9
-    if len(standards.facts.feature_signals) >= 2:
-        facts_pts += 8
-    elif len(standards.facts.feature_signals) == 1:
-        facts_pts += 4
-
-    total = _clamp_score(llms_pts + json_ld_pts + headings_pts + facts_pts)
-    return ComprehensionBreakdown(
-        llms_txt_score=llms_pts,
-        json_ld_score=json_ld_pts,
-        semantic_headings_score=headings_pts,
-        product_facts_score=facts_pts,
-        total=total,
+    """Calculate the 0-100 comprehension score across four 25-point pillars."""
+    llms = standards.llms_txt
+    llms_pts = (
+        10 + 5 * llms.has_h1_title + 5 * llms.has_blockquote_summary + 5 * llms.has_h2_link_sections
+        if llms.exists
+        else 0
     )
+
+    ld, og = standards.json_ld, standards.open_graph
+    json_ld_pts = (
+        (5 if ld.raw_blocks_count > ld.invalid_blocks_count else 0)
+        + (10 if ld.has_product or ld.has_software_application else 0)
+        + (5 if ld.has_offer else 0)
+        + (5 if ld.has_organization or (bool(og.og_title) and bool(og.og_description)) else 0)
+    )
+
+    h = standards.headings
+    total_agents = len(standards.robots_ai.agent_rules)
+    bot_pts = round(5 * len(standards.robots_ai.allowed_agents) / total_agents) if total_agents else 5
+    headings_pts = (
+        (10 if h.has_single_h1 else (5 if h.h1_count > 1 else 0))
+        + (7 + (3 if h.h1_precedes_h2 else 0) if h.has_h2_sections else 0)
+        + bot_pts
+    )
+
+    f = standards.facts
+    facts_pts = (
+        (4 if f.product_name else 0)
+        + (4 if f.description else 0)
+        + (9 if f.pricing_signals or f.price else 0)
+        + (8 if len(f.feature_signals) >= 2 else (4 if len(f.feature_signals) == 1 else 0))
+    )
+
+    total = max(0, min(100, llms_pts + json_ld_pts + headings_pts + facts_pts))
+    return ComprehensionBreakdown(llms_pts, json_ld_pts, headings_pts, facts_pts, total)
 
 
 def compute_overall_score(visual_score: int, comprehension_score: int) -> int:
     """Combine visual_score (50%) and comprehension_score (50%) into overall_score (0-100)."""
-    clamped_visual = _clamp_score(visual_score)
-    clamped_comp = _clamp_score(comprehension_score)
-    return _clamp_score(
-        VISUAL_WEIGHT * clamped_visual + COMPREHENSION_WEIGHT * clamped_comp
-    )
+    v = max(0, min(100, int(round(visual_score))))
+    c = max(0, min(100, int(round(comprehension_score))))
+    return max(0, min(100, int(round(0.5 * v + 0.5 * c))))
 
 
 def score_audit(visual_score: int, standards: StandardsAuditResult) -> AuditScoreSummary:
-    """Compute comprehension breakdown and weighted overall score for an audit."""
-    clamped_visual = _clamp_score(visual_score)
+    v = max(0, min(100, int(round(visual_score))))
     breakdown = compute_comprehension_score(standards)
-    overall = compute_overall_score(clamped_visual, breakdown.total)
     return AuditScoreSummary(
-        visual_score=clamped_visual,
+        visual_score=v,
         comprehension_score=breakdown.total,
-        overall_score=overall,
+        overall_score=compute_overall_score(v, breakdown.total),
         comprehension_breakdown=breakdown,
     )
