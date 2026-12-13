@@ -28,7 +28,7 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const [isInView, setIsInView] = useState(false)
+  const [isInView, setIsInView] = useState(true)
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 })
 
   const memoizedColor = useMemo(() => {
@@ -120,19 +120,29 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
 
     if (canvas && container && ctx) {
       const updateCanvasSize = () => {
-        const newWidth = width || container.clientWidth
-        const newHeight = height || container.clientHeight
+        const newWidth = width || container.clientWidth || window.innerWidth
+        const newHeight = height || container.clientHeight || window.innerHeight
+        if (newWidth <= 0 || newHeight <= 0) return
         setCanvasSize({ width: newWidth, height: newHeight })
         gridParams = setupCanvas(canvas, newWidth, newHeight)
+        drawGrid(
+          ctx,
+          canvas.width,
+          canvas.height,
+          gridParams.cols,
+          gridParams.rows,
+          gridParams.squares,
+          gridParams.dpr
+        )
       }
 
       updateCanvasSize()
 
-      let lastTime = 0
+      let lastTime = performance.now()
       const animate = (time: number) => {
         if (!isInView || !gridParams) return
 
-        const deltaTime = (time - lastTime) / 1000
+        const deltaTime = Math.min(0.1, Math.max(0, (time - lastTime) / 1000))
         lastTime = time
 
         updateSquares(gridParams.squares, deltaTime)
@@ -159,7 +169,7 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
         },
         { threshold: 0 }
       )
-      intersectionObserver.observe(canvas)
+      intersectionObserver.observe(container)
 
       if (isInView) {
         animationFrameId = requestAnimationFrame(animate)
@@ -182,16 +192,17 @@ export const FlickeringGrid: React.FC<FlickeringGridProps> = ({
   return (
     <div
       ref={containerRef}
-      className={cn(`h-full w-full ${className}`)}
+      className={cn("h-screen w-screen", className)}
       {...props}
     >
       <canvas
         ref={canvasRef}
-        className="pointer-events-none"
-        style={{
-          width: canvasSize.width,
-          height: canvasSize.height,
-        }}
+        className="pointer-events-none block h-full w-full"
+        style={
+          canvasSize.width > 0 && canvasSize.height > 0
+            ? { width: canvasSize.width, height: canvasSize.height }
+            : undefined
+        }
       />
     </div>
   )

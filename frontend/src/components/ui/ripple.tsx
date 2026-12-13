@@ -18,21 +18,20 @@ export const Ripple = React.memo(function Ripple({
   return (
     <div
       className={cn(
-        "pointer-events-none absolute inset-0 mask-[linear-gradient(to_bottom,white,transparent)] select-none",
+        "pointer-events-none absolute inset-0 select-none overflow-hidden",
         className
       )}
       {...props}
     >
       {Array.from({ length: numCircles }, (_, i) => {
         const size = mainCircleSize + i * 70
-        const opacity = mainCircleOpacity - i * 0.03
+        const opacity = Math.max(0.05, mainCircleOpacity - i * 0.03)
         const animationDelay = `${i * 0.06}s`
-        const borderStyle = "solid"
 
         return (
           <div
             key={i}
-            className={`animate-ripple bg-foreground/25 absolute rounded-full border shadow-xl motion-reduce:animate-none`}
+            className="animate-ripple absolute rounded-full border border-sky-400/35 bg-sky-400/10 shadow-xl motion-reduce:animate-none"
             style={
               {
                 "--i": i,
@@ -40,9 +39,8 @@ export const Ripple = React.memo(function Ripple({
                 height: `${size}px`,
                 opacity,
                 animationDelay,
-                borderStyle,
+                borderStyle: "solid",
                 borderWidth: "1px",
-                borderColor: `var(--foreground)`,
                 top: "50%",
                 left: "50%",
                 transform: "translate(-50%, -50%) scale(1)",

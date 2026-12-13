@@ -1,13 +1,10 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
-import { Card } from "@astryxdesign/core/Card";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
-import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -302,6 +299,7 @@ const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
 
 export default function HomePage() {
   const eventSourceRef = useRef<EventSource | null>(null);
+  const liveViewportRef = useRef<HTMLDivElement | null>(null);
 
   const [urlInput, setUrlInput] = useState("");
   const [isUrlFocused, setIsUrlFocused] = useState(false);
@@ -314,6 +312,7 @@ export default function HomePage() {
   const [progressPercent, setProgressPercent] = useState(0);
   const [progressMessage, setProgressMessage] = useState("");
   const [liveFrameBase64, setLiveFrameBase64] = useState<string | null>(null);
+  const [frameSeq, setFrameSeq] = useState(0);
   const [isLiveViewExpanded, setIsLiveViewExpanded] = useState(true);
   const [areScreenshotsExpanded, setAreScreenshotsExpanded] = useState(true);
 
@@ -326,6 +325,15 @@ export default function HomePage() {
       eventSourceRef.current?.close();
     };
   }, []);
+
+  useEffect(() => {
+    if (frameSeq > 0 && liveViewportRef.current) {
+      liveViewportRef.current.scrollTo({
+        top: liveViewportRef.current.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+  }, [frameSeq]);
 
   const indexedIssues: IndexedIssue[] = (auditResult?.issues ?? []).map(
     (issue, idx) => ({ ...issue, id: `${issue.severity}-${issue.category}-${idx}` })
@@ -372,6 +380,7 @@ export default function HomePage() {
     setProgressPercent(5);
     setProgressMessage("Connecting to AgentView live audit stream...");
     setLiveFrameBase64(null);
+    setFrameSeq(0);
     setIsLiveViewExpanded(true);
 
     const streamUrl = `${API_BASE_URL}/api/audit/stream?url=${encodeURIComponent(
@@ -393,6 +402,7 @@ export default function HomePage() {
         }
         if (data.frame_base64) {
           setLiveFrameBase64(data.frame_base64);
+          setFrameSeq((seq) => seq + 1);
         }
       } catch {
         // Ignore malformed progress chunks
@@ -500,36 +510,32 @@ export default function HomePage() {
     : [];
 
   return (
-    <AppShell height="auto" contentPadding={6} className="agentview-shell">
-      {/* Dynamic Ambient Background: FlickeringGrid when idle, Ripple while processing */}
+    <>
+      {/* Dynamic Ambient Background (z-[1] sits above dark body canvas, behind z-[2] UI) */}
       <div
         aria-hidden="true"
-        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
+        className="pointer-events-none fixed inset-0 z-[1] h-screen w-screen overflow-hidden"
       >
-        <div
-          className={`absolute inset-0 transition-opacity duration-500 ${
-            isLoading ? "opacity-0" : "opacity-100"
-          }`}
-        >
+        {!isLoading ? (
           <FlickeringGrid
             className="h-full w-full"
-            maxOpacity={0.12}
-            flickerChance={0.2}
-            color="#64748b"
+            squareSize={4}
+            gridGap={6}
+            color="#94a3b8"
+            maxOpacity={0.14}
+            flickerChance={0.25}
           />
-        </div>
-        <div
-          className={`absolute inset-0 transition-opacity duration-500 ${
-            isLoading ? "opacity-55" : "opacity-0"
-          }`}
-        >
-          {isLoading && (
-            <Ripple mainCircleSize={220} mainCircleOpacity={0.18} numCircles={7} />
-          )}
-        </div>
+        ) : (
+          <Ripple
+            mainCircleSize={220}
+            mainCircleOpacity={0.28}
+            numCircles={7}
+          />
+        )}
       </div>
 
-      <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
+      <main className="relative z-[2] min-h-screen bg-transparent px-6 py-8">
+        <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
         {/* Hero Backdrop behind Header + URL Bar */}
         <VStack gap={5} className="agentview-hero-backdrop">
           <VStack gap={1}>
@@ -543,9 +549,11 @@ export default function HomePage() {
             </Text>
           </VStack>
 
-          <Card padding={4} elevation="low">
-            <VStack gap={3}>
-              <HStack align="end" wrap="wrap" gap={3}>
+          <VStack
+            gap={3}
+            className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-5 backdrop-blur-md"
+          >
+            <HStack align="end" wrap="wrap" gap={3}>
                 <StackItem size="fill">
                   <div
                     className="relative w-full"
@@ -634,39 +642,44 @@ export default function HomePage() {
                     </HStack>
                   </VStack>
 
-                  <Card padding={3} variant="muted" elevation="none">
-                    <VStack gap={2}>
-                      <HStack justify="between" align="center" gap={2}>
-                        <HStack align="center" gap={2}>
-                          <Badge label="LIVE" variant="info" />
-                          <Text type="label">Agent Browser View (Live)</Text>
-                        </HStack>
-                        <Button
-                          label={isLiveViewExpanded ? "Collapse" : "Expand"}
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setIsLiveViewExpanded((v) => !v)}
-                        />
+                  <VStack
+                    gap={2}
+                    className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-4 backdrop-blur-md"
+                  >
+                    <HStack justify="between" align="center" gap={2}>
+                      <HStack align="center" gap={2}>
+                        <Badge label="LIVE" variant="info" />
+                        <Text type="label">Agent Browser View (Live)</Text>
                       </HStack>
+                      <Button
+                        label={isLiveViewExpanded ? "Collapse" : "Expand"}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setIsLiveViewExpanded((v) => !v)}
+                      />
+                    </HStack>
 
-                      {isLiveViewExpanded && (
-                        <VStack className="max-h-[360px] overflow-y-auto rounded border border-white/10">
-                          {liveFrameBase64 ? (
-                            <img
-                              src={`data:image/jpeg;base64,${liveFrameBase64}`}
-                              alt="Live agent browser scan frame"
-                              className="w-full object-contain"
-                            />
-                          ) : (
-                            <EmptyState
-                              title="Waiting for first browser frame..."
-                              isCompact
-                            />
-                          )}
-                        </VStack>
-                      )}
-                    </VStack>
-                  </Card>
+                    {isLiveViewExpanded && (
+                      <div
+                        ref={liveViewportRef}
+                        className="max-h-[360px] overflow-y-auto scroll-smooth rounded border border-white/10 bg-[#0d1219]/95 backdrop-blur-md"
+                      >
+                        {liveFrameBase64 ? (
+                          <img
+                            key={frameSeq}
+                            src={`data:image/jpeg;base64,${liveFrameBase64}`}
+                            alt="Live agent browser scan frame"
+                            className="live-frame-glide w-full object-contain"
+                          />
+                        ) : (
+                          <EmptyState
+                            title="Waiting for first browser frame..."
+                            isCompact
+                          />
+                        )}
+                      </div>
+                    )}
+                  </VStack>
                 </VStack>
               )}
 
@@ -679,8 +692,7 @@ export default function HomePage() {
                   onDismiss={() => setErrorMessage(null)}
                 />
               )}
-            </VStack>
-          </Card>
+          </VStack>
         </VStack>
 
         {/* 3 Dark-Graphite KPI Score Cards with Circular Gauge Rings */}
@@ -691,7 +703,7 @@ export default function HomePage() {
               <VStack
                 key={title}
                 gap={3}
-                className="relative overflow-hidden rounded-xl border border-white/10 bg-[#0d1219] p-5 transition-all hover:-translate-y-0.5 hover:border-slate-500/50"
+                className="relative overflow-hidden rounded-xl border border-white/10 bg-[#0d1219]/85 p-5 backdrop-blur-sm transition-all hover:-translate-y-0.5 hover:border-slate-500/50"
               >
                 <span
                   aria-hidden="true"
@@ -727,7 +739,7 @@ export default function HomePage() {
         </Grid>
 
         {!auditResult ? (
-          <Card padding={6} elevation="none">
+          <VStack className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-8 backdrop-blur-md">
             <EmptyState
               title="Ready to audit a page"
               description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to watch the live scan and generate AI-ready artifacts."
@@ -743,7 +755,7 @@ export default function HomePage() {
                 </button>
               }
             />
-          </Card>
+          </VStack>
         ) : (
           <VStack gap={4}>
             {blockedIssue && (
@@ -806,57 +818,60 @@ export default function HomePage() {
 
                 {areScreenshotsExpanded && (
                   <Grid columns={{ minWidth: 340, max: 2 }} gap={4}>
-                    <Card padding={4} elevation="low">
-                      <VStack gap={3}>
-                        <HStack justify="between" align="center">
-                          <Heading level={3}>Original Screenshot</Heading>
-                          <Badge
-                            label={viewport === "desktop" ? "1440px" : "390px"}
-                            variant="neutral"
-                          />
-                        </HStack>
-                        {auditResult.original_image_base64 ? (
-                          <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
-                            <img
-                              src={`data:image/png;base64,${auditResult.original_image_base64}`}
-                              alt="Original captured page screenshot"
-                              className="w-full object-contain"
-                            />
-                          </VStack>
-                        ) : (
-                          <EmptyState
-                            title="Original screenshot unavailable"
-                            isCompact
-                          />
-                        )}
-                      </VStack>
-                    </Card>
-
-                    <Card padding={4} elevation="low">
-                      <VStack gap={3}>
-                        <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                          <Heading level={3}>CV-Annotated Agent View</Heading>
-                          <HStack gap={1}>
-                            <Badge label={`P0: ${counts.P0}`} variant="error" />
-                            <Badge label={`P1: ${counts.P1}`} variant="warning" />
-                            <Badge label={`P2: ${counts.P2}`} variant="info" />
-                          </HStack>
-                        </HStack>
+                    <VStack
+                      gap={3}
+                      className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
+                    >
+                      <HStack justify="between" align="center">
+                        <Heading level={3}>Original Screenshot</Heading>
+                        <Badge
+                          label={viewport === "desktop" ? "1440px" : "390px"}
+                          variant="neutral"
+                        />
+                      </HStack>
+                      {auditResult.original_image_base64 ? (
                         <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
                           <img
-                            src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
-                            alt="Computer-vision annotated screenshot showing agent issues"
+                            src={`data:image/png;base64,${auditResult.original_image_base64}`}
+                            alt="Original captured page screenshot"
                             className="w-full object-contain"
                           />
                         </VStack>
+                      ) : (
+                        <EmptyState
+                          title="Original screenshot unavailable"
+                          isCompact
+                        />
+                      )}
+                    </VStack>
+
+                    <VStack
+                      gap={3}
+                      className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
+                    >
+                      <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                        <Heading level={3}>CV-Annotated Agent View</Heading>
+                        <HStack gap={1}>
+                          <Badge label={`P0: ${counts.P0}`} variant="error" />
+                          <Badge label={`P1: ${counts.P1}`} variant="warning" />
+                          <Badge label={`P2: ${counts.P2}`} variant="info" />
+                        </HStack>
+                      </HStack>
+                      <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
+                        <img
+                          src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
+                          alt="Computer-vision annotated screenshot showing agent issues"
+                          className="w-full object-contain"
+                        />
                       </VStack>
-                    </Card>
+                    </VStack>
                   </Grid>
                 )}
 
-                <Divider />
-
-                <VStack gap={3}>
+                <VStack
+                  gap={4}
+                  className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-6 backdrop-blur-md"
+                >
                   <HStack justify="between" align="center" wrap="wrap" gap={3}>
                     <VStack gap={0.5}>
                       <Heading level={2}>Detected Visual Issues</Heading>
@@ -902,49 +917,52 @@ export default function HomePage() {
             {activeTab === "artifacts" && (
               <VStack gap={4}>
                 {artifactItems.map((item) => (
-                  <Card key={item.key} padding={4} elevation="low">
-                    <VStack gap={3}>
-                      <HStack justify="between" align="center" wrap="wrap" gap={3}>
-                        <VStack gap={1}>
-                          <Heading level={3}>{item.title}</Heading>
-                          <Text type="supporting" color="secondary">
-                            {item.description}
-                          </Text>
-                        </VStack>
-                        <HStack gap={2}>
-                          <Button
-                            label={copiedKey === item.key ? "Copied!" : "Copy"}
-                            variant="secondary"
-                            size="sm"
-                            onClick={() => handleCopy(item.key, item.content)}
-                          />
-                          <Button
-                            label={`Download ${item.filename}`}
-                            variant="primary"
-                            size="sm"
-                            onClick={() =>
-                              downloadFile(item.filename, item.content, item.mimeType)
-                            }
-                          />
-                        </HStack>
+                  <VStack
+                    key={item.key}
+                    gap={3}
+                    className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
+                  >
+                    <HStack justify="between" align="center" wrap="wrap" gap={3}>
+                      <VStack gap={1}>
+                        <Heading level={3}>{item.title}</Heading>
+                        <Text type="supporting" color="secondary">
+                          {item.description}
+                        </Text>
+                      </VStack>
+                      <HStack gap={2}>
+                        <Button
+                          label={copiedKey === item.key ? "Copied!" : "Copy"}
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleCopy(item.key, item.content)}
+                        />
+                        <Button
+                          label={`Download ${item.filename}`}
+                          variant="primary"
+                          size="sm"
+                          onClick={() =>
+                            downloadFile(item.filename, item.content, item.mimeType)
+                          }
+                        />
                       </HStack>
-                      <CodeBlock
-                        title={item.filename}
-                        code={item.content}
-                        language={item.language}
-                        width="100%"
-                        hasLineNumbers
-                        hasCopyButton={false}
-                        maxHeight={380}
-                      />
-                    </VStack>
-                  </Card>
+                    </HStack>
+                    <CodeBlock
+                      title={item.filename}
+                      code={item.content}
+                      language={item.language}
+                      width="100%"
+                      hasLineNumbers
+                      hasCopyButton={false}
+                      maxHeight={380}
+                    />
+                  </VStack>
                 ))}
               </VStack>
             )}
           </VStack>
         )}
-      </VStack>
-    </AppShell>
+        </VStack>
+      </main>
+    </>
   );
 }
