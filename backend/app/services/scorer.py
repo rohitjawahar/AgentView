@@ -69,7 +69,19 @@ def compute_overall_score(visual_score: int, comprehension_score: int) -> int:
     return max(0, min(100, int(round(0.5 * v + 0.5 * c))))
 
 
-def score_audit(visual_score: int, standards: StandardsAuditResult) -> AuditScoreSummary:
+def score_audit(
+    visual_score: int,
+    standards: StandardsAuditResult,
+    *,
+    is_blocked: bool = False,
+) -> AuditScoreSummary:
+    if is_blocked:
+        return AuditScoreSummary(
+            visual_score=0,
+            comprehension_score=0,
+            overall_score=0,
+            comprehension_breakdown=ComprehensionBreakdown(0, 0, 0, 0, 0),
+        )
     v = max(0, min(100, int(round(visual_score))))
     breakdown = compute_comprehension_score(standards)
     return AuditScoreSummary(

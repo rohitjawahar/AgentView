@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from app.schemas import VisualIssue
-from app.services.crawler import DOMElementBox
+from app.services.crawler import DOMElementBox, detect_bot_block
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +234,10 @@ class VisionAuditProvider(ABC):
         self,
         screenshot_bytes: bytes,
         dom_elements: Sequence[DOMElementBox],
+        *,
+        status_code: int | None = None,
+        html: str | None = None,
+        blocked_reason: str | None = None,
     ) -> VisionAuditResult: ...
 
 
@@ -249,9 +253,32 @@ class FastVisionAuditProvider(VisionAuditProvider):
         self,
         screenshot_bytes: bytes,
         dom_elements: Sequence[DOMElementBox],
+        *,
+        status_code: int | None = None,
+        html: str | None = None,
+        blocked_reason: str | None = None,
     ) -> VisionAuditResult:
         image_bgr = decode_screenshot(screenshot_bytes)
         img_h, img_w = image_bgr.shape[:2]
+
+        reason = blocked_reason or detect_bot_block(status_code, html)
+        if reason:
+            blocked_issue = VisualIssue(
+                severity="P0",
+                category="agent_blocked",
+                description=(
+                    f"This site blocks automated/AI browser agents ({reason}). "
+                    "Vision agents cannot render or navigate page content."
+                ),
+                bbox=[0, 0, img_w, min(img_h, 900)],
+            )
+            return VisionAuditResult(
+                visual_score=0,
+                annotated_image_base64=annotate_screenshot(image_bgr, [blocked_issue]),
+                issues=[blocked_issue],
+                provider=self.mode,
+            )
+
         ui_contours = detect_ui_contours(image_bgr)
         ocr_regions = self._ocr_fn(image_bgr)
 
@@ -381,6 +408,10 @@ class VlmVisionAuditProvider(VisionAuditProvider):
         self,
         screenshot_bytes: bytes,
         dom_elements: Sequence[DOMElementBox],
+        *,
+        status_code: int | None = None,
+        html: str | None = None,
+        blocked_reason: str | None = None,
     ) -> VisionAuditResult:
         raise NotImplementedError(
             f"VLM grounding provider ('{self.model_id}' on '{self.device}') is not yet enabled; use mode='fast'."
@@ -405,5 +436,14 @@ def run_vision_audit(
     mode: VisionMode = "fast",
     *,
     ocr_fn: OCRCallable | None = None,
+    status_code: int | None = None,
+    html: str | None = None,
+    blocked_reason: str | None = None,
 ) -> VisionAuditResult:
-    return get_vision_provider(mode=mode, ocr_fn=ocr_fn).analyze(screenshot_bytes, dom_elements)
+    return get_vision_provider(mode=mode, ocr_fn=ocr_fn).analyze(
+        screenshot_bytes,
+        dom_elements,
+        status_code=status_code,
+        html=html,
+        blocked_reason=blocked_reason,
+    )

@@ -1,15 +1,20 @@
-"""Async Playwright web crawler for screenshots, DOM boxes, and agent metadata files."""
+"""Playwright web crawler with full-page scroll capture, live frames, and bot-block detection."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import struct
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+import cv2
+import numpy as np
+from bs4 import BeautifulSoup
 from playwright.async_api import (
     TimeoutError as AsyncPlaywrightTimeoutError,
     async_playwright,
@@ -20,14 +25,28 @@ from playwright.sync_api import (
 )
 
 ViewportName = Literal["desktop", "mobile"]
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 VIEWPORT_CONFIGS: dict[ViewportName, dict[str, int | bool]] = {
     "desktop": {"width": 1440, "height": 900, "is_mobile": False, "has_touch": False},
-    "mobile": {"width": 390, "height": 844, "is_mobile": True, "has_touch": True},
+    "mobile": {"width": 390, "height": 844, "is_mobile": False, "has_touch": True},
 }
 
 DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000
 DEFAULT_NETWORKIDLE_TIMEOUT_MS = 3_000
+MAX_FULL_PAGE_HEIGHT = 3600
+SCROLL_STEP_DELAY_MS = 250
+
+BLOCKED_HTTP_STATUSES = frozenset({403, 429, 503})
+BOT_BLOCK_SIGNATURES: tuple[str, ...] = (
+    "access denied",
+    "you don't have permission",
+    "just a moment...",
+    "attention required",
+    "errors.edgesuite.net",
+    "verify you are human",
+)
+
 _USER_AGENTS: dict[ViewportName, str] = {
     "desktop": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -62,6 +81,8 @@ class CrawlResult:
     viewport: ViewportName
     screenshot_bytes: bytes
     raw_html: str
+    status_code: int | None = None
+    blocked_reason: str | None = None
     dom_elements: list[DOMElementBox] = field(default_factory=list)
     robots_txt_status: int | None = None
     robots_txt_exists: bool = False
@@ -72,10 +93,55 @@ class CrawlResult:
     networkidle_timed_out: bool = False
 
 
+def detect_bot_block(status_code: int | None, html: str | None = None) -> str | None:
+    """Detect WAF / bot-block responses via HTTP status code or block-page signatures."""
+    if status_code in BLOCKED_HTTP_STATUSES:
+        return f"HTTP {status_code} response blocked automated browser access"
+
+    if not html:
+        return None
+
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+    for noise in soup(["script", "style", "noscript"]):
+        noise.decompose()
+    body_text = soup.get_text(" ", strip=True)[:4000]
+    haystack = f"{title} {body_text}".lower()
+
+    for signature in BOT_BLOCK_SIGNATURES:
+        if signature in haystack:
+            return f"WAF/bot-block page signature matched ('{signature}')"
+
+    return None
+
+
+def _crop_png_height(png_bytes: bytes, max_height: int = MAX_FULL_PAGE_HEIGHT) -> bytes:
+    """Crop PNG screenshot height to max_height only when it exceeds the cap."""
+    if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        _, height = struct.unpack(">II", png_bytes[16:24])
+        if height <= max_height:
+            return png_bytes
+
+    img = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is None or img.shape[0] <= max_height:
+        return png_bytes
+
+    ok, encoded = cv2.imencode(".png", img[:max_height, :])
+    return encoded.tobytes() if ok else png_bytes
+
+
+def _emit_progress(on_progress: ProgressCallback | None, payload: dict[str, Any]) -> None:
+    if on_progress is not None:
+        on_progress(payload)
+
+
 _EXTRACT_DOM_SCRIPT = """
-() => {
+(maxHeight) => {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  const scrollX = window.scrollX || 0;
+  const scrollY = window.scrollY || 0;
+  const docHeight = Math.min(Math.max(vh, document.documentElement.scrollHeight || vh), maxHeight || 3600);
   const CTA_TEXT = /\\b(buy|add to cart|cart|shop|checkout|sign up|signup|get started|start|try|subscribe|order|demo|pricing|continue|submit|join|book|download|learn more)\\b/i;
   const CTA_CLASS = /(cta|primary|buy|checkout|add-to-cart|hero-btn|action)/i;
   const OVERLAY_HINT = /(cookie|consent|gdpr|modal|popup|pop-up|overlay|banner|dialog|drawer|interstitial|newsletter-modal)/i;
@@ -97,11 +163,13 @@ _EXTRACT_DOM_SCRIPT = """
     return 0;
   };
 
-  const clampRect = (rect) => {
-    const x1 = Math.max(0, Math.min(vw, rect.left));
-    const y1 = Math.max(0, Math.min(vh, rect.top));
-    const x2 = Math.max(0, Math.min(vw, rect.right));
-    const y2 = Math.max(0, Math.min(vh, rect.bottom));
+  const clampRect = (rect, isFixed) => {
+    const ox = isFixed ? 0 : scrollX;
+    const oy = isFixed ? 0 : scrollY;
+    const x1 = Math.max(0, Math.min(vw, rect.left + ox));
+    const y1 = Math.max(0, Math.min(docHeight, rect.top + oy));
+    const x2 = Math.max(0, Math.min(vw, rect.right + ox));
+    const y2 = Math.max(0, Math.min(docHeight, rect.bottom + oy));
     const w = Math.round(x2 - x1);
     const h = Math.round(y2 - y1);
     return w > 0 && h > 0 ? [Math.round(x1), Math.round(y1), w, h] : null;
@@ -126,7 +194,7 @@ _EXTRACT_DOM_SCRIPT = """
   for (const el of interactiveNodes) {
     const style = window.getComputedStyle(el);
     if (!isVisible(style)) continue;
-    const bbox = clampRect(el.getBoundingClientRect());
+    const bbox = clampRect(el.getBoundingClientRect(), style.position === 'fixed');
     if (!bbox) continue;
 
     const tag = el.tagName.toLowerCase();
@@ -174,7 +242,7 @@ _EXTRACT_DOM_SCRIPT = """
       continue;
     }
 
-    const bbox = clampRect(el.getBoundingClientRect());
+    const bbox = clampRect(el.getBoundingClientRect(), pos === 'fixed');
     if (!bbox || bbox[2] < 80 || bbox[3] < 36) continue;
     const bg = style.backgroundColor || '';
     if ((bg === 'transparent' || bg === 'rgba(0, 0, 0, 0)') && bbox[2] >= vw * 0.95 && bbox[3] >= vh * 0.95 && !isDialog) {
@@ -221,7 +289,9 @@ def _fetch_text_sync(url: str, timeout: float = 10.0) -> tuple[int | None, bool,
         return None, False, None
 
 
-async def _fetch_site_files(target_url: str) -> tuple[tuple[int | None, bool, str | None], tuple[int | None, bool, str | None]]:
+async def _fetch_site_files(
+    target_url: str,
+) -> tuple[tuple[int | None, bool, str | None], tuple[int | None, bool, str | None]]:
     parsed = urlparse(target_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         empty = (None, False, None)
@@ -234,20 +304,36 @@ async def _fetch_site_files(target_url: str) -> tuple[tuple[int | None, bool, st
     )
 
 
+def _scroll_positions(total_height: int, viewport_height: int) -> list[int]:
+    capped = min(max(total_height, viewport_height), MAX_FULL_PAGE_HEIGHT)
+    max_y = max(0, capped - viewport_height)
+    if max_y <= 0:
+        return []
+    positions = list(range(viewport_height, max_y, viewport_height))
+    if not positions or positions[-1] != max_y:
+        positions.append(max_y)
+    return positions
+
+
 def _crawl_sync(
     url: str,
     viewport: ViewportName,
     networkidle_timeout_ms: int,
-) -> tuple[str, bytes, str, list[dict[str, Any]], bool]:
-    """Run Playwright synchronously (used on Windows to stay compatible with uvicorn --reload)."""
+    on_progress: ProgressCallback | None,
+) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
+    """Run Playwright synchronously (used on Windows for uvicorn --reload compatibility)."""
     vp = VIEWPORT_CONFIGS[viewport]
+    vp_h = int(vp["height"])
     networkidle_timed_out = False
+    status_code: int | None = None
+
+    _emit_progress(on_progress, {"stage": "loading", "percent": 10, "message": f"Launching browser for {url}..."})
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             context = browser.new_context(
-                viewport={"width": int(vp["width"]), "height": int(vp["height"])},
+                viewport={"width": int(vp["width"]), "height": vp_h},
                 is_mobile=bool(vp["is_mobile"]),
                 has_touch=bool(vp["has_touch"]),
                 device_scale_factor=1,
@@ -256,36 +342,78 @@ def _crawl_sync(
             page = context.new_page()
 
             try:
-                page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
+                response = page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
+                status_code = response.status if response is not None else None
                 page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
             except SyncPlaywrightTimeoutError:
                 networkidle_timed_out = True
 
+            if on_progress is not None:
+                first_jpeg = page.screenshot(type="jpeg", quality=60, full_page=False)
+                _emit_progress(
+                    on_progress,
+                    {
+                        "stage": "scrolling",
+                        "percent": 25,
+                        "scroll_y": 0,
+                        "message": "Page loaded — scanning above-the-fold view...",
+                        "frame_base64": base64.b64encode(first_jpeg).decode("ascii"),
+                    },
+                )
+
+            if status_code not in BLOCKED_HTTP_STATUSES:
+                total_height = int(page.evaluate("() => document.documentElement.scrollHeight || window.innerHeight"))
+                steps = _scroll_positions(total_height, vp_h)
+                for idx, y in enumerate(steps, start=1):
+                    page.evaluate("y => window.scrollTo(0, y)", y)
+                    page.wait_for_timeout(SCROLL_STEP_DELAY_MS)
+                    if on_progress is not None:
+                        frame_jpeg = page.screenshot(type="jpeg", quality=60, full_page=False)
+                        pct = 25 + int(40 * idx / max(1, len(steps)))
+                        _emit_progress(
+                            on_progress,
+                            {
+                                "stage": "scrolling",
+                                "percent": pct,
+                                "scroll_y": y,
+                                "message": f"Scrolling page ({y}px / {min(total_height, MAX_FULL_PAGE_HEIGHT)}px)...",
+                                "frame_base64": base64.b64encode(frame_jpeg).decode("ascii"),
+                            },
+                        )
+                if steps:
+                    page.evaluate("() => window.scrollTo(0, 0)")
+
             final_url = page.url or url
-            screenshot_bytes = page.screenshot(type="png", full_page=False)
+            raw_png = page.screenshot(type="png", full_page=True)
+            screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
             raw_html = page.content()
-            raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT)
+            raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
             context.close()
         finally:
             browser.close()
 
-    return final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+    return final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
 
 
 async def _crawl_async(
     url: str,
     viewport: ViewportName,
     networkidle_timeout_ms: int,
-) -> tuple[str, bytes, str, list[dict[str, Any]], bool]:
+    on_progress: ProgressCallback | None,
+) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
     """Run Playwright asynchronously on non-Windows platforms."""
     vp = VIEWPORT_CONFIGS[viewport]
+    vp_h = int(vp["height"])
     networkidle_timed_out = False
+    status_code: int | None = None
+
+    _emit_progress(on_progress, {"stage": "loading", "percent": 10, "message": f"Launching browser for {url}..."})
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         try:
             context = await browser.new_context(
-                viewport={"width": int(vp["width"]), "height": int(vp["height"])},
+                viewport={"width": int(vp["width"]), "height": vp_h},
                 is_mobile=bool(vp["is_mobile"]),
                 has_touch=bool(vp["has_touch"]),
                 device_scale_factor=1,
@@ -294,41 +422,84 @@ async def _crawl_async(
             page = await context.new_page()
 
             try:
-                await page.goto(
+                response = await page.goto(
                     url,
                     wait_until="domcontentloaded",
                     timeout=DEFAULT_NAVIGATION_TIMEOUT_MS,
                 )
+                status_code = response.status if response is not None else None
                 await page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
             except AsyncPlaywrightTimeoutError:
                 networkidle_timed_out = True
 
+            if on_progress is not None:
+                first_jpeg = await page.screenshot(type="jpeg", quality=60, full_page=False)
+                _emit_progress(
+                    on_progress,
+                    {
+                        "stage": "scrolling",
+                        "percent": 25,
+                        "scroll_y": 0,
+                        "message": "Page loaded — scanning above-the-fold view...",
+                        "frame_base64": base64.b64encode(first_jpeg).decode("ascii"),
+                    },
+                )
+
+            if status_code not in BLOCKED_HTTP_STATUSES:
+                total_height = int(
+                    await page.evaluate("() => document.documentElement.scrollHeight || window.innerHeight")
+                )
+                steps = _scroll_positions(total_height, vp_h)
+                for idx, y in enumerate(steps, start=1):
+                    await page.evaluate("y => window.scrollTo(0, y)", y)
+                    await page.wait_for_timeout(SCROLL_STEP_DELAY_MS)
+                    if on_progress is not None:
+                        frame_jpeg = await page.screenshot(type="jpeg", quality=60, full_page=False)
+                        pct = 25 + int(40 * idx / max(1, len(steps)))
+                        _emit_progress(
+                            on_progress,
+                            {
+                                "stage": "scrolling",
+                                "percent": pct,
+                                "scroll_y": y,
+                                "message": f"Scrolling page ({y}px / {min(total_height, MAX_FULL_PAGE_HEIGHT)}px)...",
+                                "frame_base64": base64.b64encode(frame_jpeg).decode("ascii"),
+                            },
+                        )
+                if steps:
+                    await page.evaluate("() => window.scrollTo(0, 0)")
+
             final_url = page.url or url
-            screenshot_bytes = await page.screenshot(type="png", full_page=False)
+            raw_png = await page.screenshot(type="png", full_page=True)
+            screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
             raw_html = await page.content()
-            raw_elements = await page.evaluate(_EXTRACT_DOM_SCRIPT)
+            raw_elements = await page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
             await context.close()
         finally:
             await browser.close()
 
-    return final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+    return final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
 
 
 async def crawl_page(
     url: str,
     viewport: ViewportName = "desktop",
     networkidle_timeout_ms: int = DEFAULT_NETWORKIDLE_TIMEOUT_MS,
+    on_progress: ProgressCallback | None = None,
 ) -> CrawlResult:
     """Load target URL with Playwright Chromium and collect visual + DOM artifacts."""
     if sys.platform == "win32":
-        final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
-            await asyncio.to_thread(_crawl_sync, url, viewport, networkidle_timeout_ms)
+        final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
+            await asyncio.to_thread(
+                _crawl_sync, url, viewport, networkidle_timeout_ms, on_progress
+            )
         )
     else:
-        final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
-            await _crawl_async(url, viewport, networkidle_timeout_ms)
+        final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
+            await _crawl_async(url, viewport, networkidle_timeout_ms, on_progress)
         )
 
+    blocked_reason = detect_bot_block(status_code, raw_html)
     (robots_status, robots_exists, robots_content), (llms_status, llms_exists, llms_content) = (
         await _fetch_site_files(final_url)
     )
@@ -339,6 +510,8 @@ async def crawl_page(
         viewport=viewport,
         screenshot_bytes=screenshot_bytes,
         raw_html=raw_html,
+        status_code=status_code,
+        blocked_reason=blocked_reason,
         dom_elements=[DOMElementBox(**item) for item in raw_elements],
         robots_txt_status=robots_status,
         robots_txt_exists=robots_exists,

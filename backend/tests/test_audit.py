@@ -170,3 +170,37 @@ def test_cors_allows_localhost_3000() -> None:
     )
     assert response.status_code == 200
     assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_bot_block_detection_sets_p0_agent_blocked_and_zeroes_all_scores() -> None:
+    png_bytes = (FIXTURES_DIR / "good_page.png").read_bytes()
+    waf_html = (
+        "<html><head><title>Access Denied</title></head>"
+        "<body><h1>Access Denied</h1>"
+        "<p>You don't have permission to access this resource on errors.edgesuite.net.</p>"
+        "</body></html>"
+    )
+
+    # Trigger via HTTP 403
+    vision_403 = run_vision_audit(png_bytes, [], mode="fast", status_code=403, html="<html></html>")
+    assert vision_403.visual_score == 0
+    assert len(vision_403.issues) == 1
+    assert vision_403.issues[0].severity == "P0"
+    assert vision_403.issues[0].category == "agent_blocked"
+
+    # Trigger via block-page text signature even on HTTP 200
+    vision_sig = run_vision_audit(png_bytes, [], mode="fast", status_code=200, html=waf_html)
+    assert vision_sig.visual_score == 0
+    assert vision_sig.issues[0].severity == "P0"
+    assert vision_sig.issues[0].category == "agent_blocked"
+
+    standards = analyze_standards(
+        html=(FIXTURES_DIR / "good_page.html").read_text(encoding="utf-8"),
+        url="https://blocked.example.com/",
+        llms_txt_exists=True,
+        llms_txt_content=GOOD_LLMS_TXT,
+    )
+    scores = score_audit(visual_score=vision_403.visual_score, standards=standards, is_blocked=True)
+    assert scores.visual_score == 0
+    assert scores.comprehension_score == 0
+    assert scores.overall_score == 0
