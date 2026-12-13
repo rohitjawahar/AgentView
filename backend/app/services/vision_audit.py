@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ import numpy as np
 
 from app.schemas import VisualIssue
 from app.services.crawler import DOMElementBox
+
+logger = logging.getLogger(__name__)
 
 VisionMode = Literal["fast", "vlm"]
 
@@ -48,17 +51,43 @@ class VisionAuditResult:
 OCRCallable = Callable[[np.ndarray], list[OCRRegion]]
 
 _easyocr_reader = None
+_easyocr_device: Literal["cuda", "cpu"] | None = None
 _easyocr_lock = threading.Lock()
 
 
+def _detect_cuda_available() -> bool:
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
 def _get_easyocr_reader():
-    global _easyocr_reader
+    global _easyocr_reader, _easyocr_device
     if _easyocr_reader is None:
         with _easyocr_lock:
             if _easyocr_reader is None:
                 import easyocr
 
-                _easyocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+                use_gpu = _detect_cuda_available()
+                if use_gpu:
+                    try:
+                        _easyocr_reader = easyocr.Reader(["en"], gpu=True, verbose=False)
+                        _easyocr_device = "cuda"
+                    except Exception as exc:
+                        logger.warning(
+                            "EasyOCR CUDA initialization failed (%s); falling back to CPU.",
+                            exc,
+                        )
+                        _easyocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+                        _easyocr_device = "cpu"
+                else:
+                    _easyocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+                    _easyocr_device = "cpu"
+
+                logger.info("EasyOCR initialized on device=%s", _easyocr_device)
     return _easyocr_reader
 
 

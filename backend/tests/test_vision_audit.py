@@ -215,3 +215,36 @@ def test_vlm_provider_stub_interface() -> None:
     img = np.full((100, 100, 3), 255, dtype=np.uint8)
     with pytest.raises(NotImplementedError, match="nvidia/LocateAnything-3B"):
         provider.analyze(_encode_png(img), [])
+
+
+def test_easyocr_cuda_auto_detect_falls_back_to_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import types
+    from app.services import vision_audit
+
+    calls: list[bool] = []
+
+    class FakeReader:
+        def __init__(self, langs, gpu=False, verbose=False):
+            calls.append(gpu)
+            if gpu:
+                raise RuntimeError("CUDA OOM")
+
+    monkeypatch.setattr(vision_audit, "_easyocr_reader", None)
+    monkeypatch.setattr(vision_audit, "_easyocr_device", None)
+    monkeypatch.setattr(vision_audit, "_detect_cuda_available", lambda: True)
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "easyocr",
+        types.SimpleNamespace(Reader=FakeReader),
+    )
+
+    with caplog.at_level("INFO", logger=vision_audit.__name__):
+        reader = vision_audit._get_easyocr_reader()
+
+    assert isinstance(reader, FakeReader)
+    assert calls == [True, False]
+    assert vision_audit._easyocr_device == "cpu"
+    assert "device=cpu" in caplog.text

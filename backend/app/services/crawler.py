@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from playwright.async_api import (
-    TimeoutError as PlaywrightTimeoutError,
+    TimeoutError as AsyncPlaywrightTimeoutError,
     async_playwright,
+)
+from playwright.sync_api import (
+    TimeoutError as SyncPlaywrightTimeoutError,
+    sync_playwright,
 )
 
 ViewportName = Literal["desktop", "mobile"]
@@ -21,7 +26,8 @@ VIEWPORT_CONFIGS: dict[ViewportName, dict[str, int | bool]] = {
     "mobile": {"width": 390, "height": 844, "is_mobile": True, "has_touch": True},
 }
 
-DEFAULT_TIMEOUT_MS = 15_000
+DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000
+DEFAULT_NETWORKIDLE_TIMEOUT_MS = 3_000
 _USER_AGENTS: dict[ViewportName, str] = {
     "desktop": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -228,12 +234,50 @@ async def _fetch_site_files(target_url: str) -> tuple[tuple[int | None, bool, st
     )
 
 
-async def crawl_page(
+def _crawl_sync(
     url: str,
-    viewport: ViewportName = "desktop",
-    networkidle_timeout_ms: int = DEFAULT_TIMEOUT_MS,
-) -> CrawlResult:
-    """Load target URL with async Playwright Chromium and collect visual + DOM artifacts."""
+    viewport: ViewportName,
+    networkidle_timeout_ms: int,
+) -> tuple[str, bytes, str, list[dict[str, Any]], bool]:
+    """Run Playwright synchronously (used on Windows to stay compatible with uvicorn --reload)."""
+    vp = VIEWPORT_CONFIGS[viewport]
+    networkidle_timed_out = False
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                viewport={"width": int(vp["width"]), "height": int(vp["height"])},
+                is_mobile=bool(vp["is_mobile"]),
+                has_touch=bool(vp["has_touch"]),
+                device_scale_factor=1,
+                user_agent=_USER_AGENTS[viewport],
+            )
+            page = context.new_page()
+
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
+                page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
+            except SyncPlaywrightTimeoutError:
+                networkidle_timed_out = True
+
+            final_url = page.url or url
+            screenshot_bytes = page.screenshot(type="png", full_page=False)
+            raw_html = page.content()
+            raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT)
+            context.close()
+        finally:
+            browser.close()
+
+    return final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+
+
+async def _crawl_async(
+    url: str,
+    viewport: ViewportName,
+    networkidle_timeout_ms: int,
+) -> tuple[str, bytes, str, list[dict[str, Any]], bool]:
+    """Run Playwright asynchronously on non-Windows platforms."""
     vp = VIEWPORT_CONFIGS[viewport]
     networkidle_timed_out = False
 
@@ -250,9 +294,13 @@ async def crawl_page(
             page = await context.new_page()
 
             try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_TIMEOUT_MS)
+                await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=DEFAULT_NAVIGATION_TIMEOUT_MS,
+                )
                 await page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
-            except PlaywrightTimeoutError:
+            except AsyncPlaywrightTimeoutError:
                 networkidle_timed_out = True
 
             final_url = page.url or url
@@ -262,6 +310,24 @@ async def crawl_page(
             await context.close()
         finally:
             await browser.close()
+
+    return final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+
+
+async def crawl_page(
+    url: str,
+    viewport: ViewportName = "desktop",
+    networkidle_timeout_ms: int = DEFAULT_NETWORKIDLE_TIMEOUT_MS,
+) -> CrawlResult:
+    """Load target URL with Playwright Chromium and collect visual + DOM artifacts."""
+    if sys.platform == "win32":
+        final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
+            await asyncio.to_thread(_crawl_sync, url, viewport, networkidle_timeout_ms)
+        )
+    else:
+        final_url, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
+            await _crawl_async(url, viewport, networkidle_timeout_ms)
+        )
 
     (robots_status, robots_exists, robots_content), (llms_status, llms_exists, llms_content) = (
         await _fetch_site_files(final_url)

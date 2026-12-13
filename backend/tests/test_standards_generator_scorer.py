@@ -250,3 +250,33 @@ def test_scorer_50_50_weighting_and_comprehension_bounds() -> None:
     assert summary.visual_score == 80
     assert summary.comprehension_score == 100
     assert summary.overall_score == 90
+
+
+def test_pricing_extraction_ignores_demo_widgets_and_keeps_contextual_pricing() -> None:
+    html = """<!DOCTYPE html>
+    <html>
+    <body>
+      <main>
+        <h1>PayStack Demo</h1>
+        <section>
+          <h2>Interactive Checkout Preview</h2>
+          <p>Sample order: Pay $120.00 to Acme Coffee Roasters. FX convert €500.00 to $542.10 instantly.</p>
+          <p>Recent payout settled: $4,820.50 to checking account.</p>
+        </section>
+        <section>
+          <h2>Transparent Pricing</h2>
+          <p>Starter plan is $29/mo with a 2.9% + $0.30 transaction fee. Enterprise tiers available.</p>
+        </section>
+      </main>
+    </body>
+    </html>
+    """
+    result = analyze_standards(html=html, url="https://paystack.example.com/")
+    signals = result.facts.pricing_signals
+
+    assert "$29/mo" in signals
+    assert "$0.30" in signals
+    assert "$120.00" not in signals
+    assert "€500.00" not in signals
+    assert "$542.10" not in signals
+    assert "$4,820.50" not in signals

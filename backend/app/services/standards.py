@@ -27,6 +27,15 @@ _PRICE_RE = re.compile(
     r"(?:\s?(?:/|per)\s?(?:mo|month|yr|year|user|seat|wk|week))?)",
     re.IGNORECASE,
 )
+_PRICING_CONTEXT_RE = re.compile(
+    r"(?:/\s*(?:mo|month|yr|year|user|seat|wk|week)\b|"
+    r"\b(?:plan|plans|tier|tiers|pricing|price|priced|"
+    r"per\s+(?:month|year|user|seat|unit|transaction)|"
+    r"billed\s+(?:monthly|annually|yearly)|free|enterprise|fee|fees|"
+    r"starting\s+at|subscription|pro|starter)\b)",
+    re.IGNORECASE,
+)
+_PRICING_CONTEXT_WINDOW = 80
 _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP"}
 _SOFTWARE_HINT_RE = re.compile(
     r"\b(saas|api|sdk|cloud|workspace|platform|software|app|dashboard|automation|developer|ai agent)\b",
@@ -316,7 +325,25 @@ def _extract_facts(
     pricing_signals: list[str] = []
     if price:
         pricing_signals.append(f"{price_currency} {price}".strip() if price_currency else price)
-    pricing_signals.extend(_clean(m) for m in _PRICE_RE.findall(_clean(main.get_text(" ", strip=True))))
+
+    block_tags = {"p", "li", "td", "dd", "div"}
+    for el in main.find_all(block_tags):
+        if el.find_parent(["nav", "footer", "header"]):
+            continue
+        # Only inspect leaf blocks (skip outer wrapper divs that contain child blocks)
+        if el.name == "div" and el.find(block_tags):
+            continue
+        block_text = _clean(el.get_text(" ", strip=True))
+        if not block_text:
+            continue
+        parent_sec = el.find_parent(["section", "article"])
+        sec_heading = _clean(parent_sec.find(["h2", "h3"]).get_text()) if parent_sec and parent_sec.find(["h2", "h3"]) else ""
+        sec_is_pricing = bool(sec_heading and _PRICING_CONTEXT_RE.search(sec_heading))
+        for match in _PRICE_RE.finditer(block_text):
+            start = max(0, match.start() - _PRICING_CONTEXT_WINDOW)
+            end = min(len(block_text), match.end() + _PRICING_CONTEXT_WINDOW)
+            if sec_is_pricing or _PRICING_CONTEXT_RE.search(block_text[start:end]):
+                pricing_signals.append(_clean(match.group(0)))
     pricing_signals = _dedupe(pricing_signals)[:8]
 
     if price is None and pricing_signals:
