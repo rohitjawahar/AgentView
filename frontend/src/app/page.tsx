@@ -11,11 +11,6 @@ import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
-import { ProgressBar } from "@astryxdesign/core/ProgressBar";
-import {
-  SegmentedControl,
-  SegmentedControlItem,
-} from "@astryxdesign/core/SegmentedControl";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
 import {
   Table,
@@ -48,6 +43,12 @@ type StreamProgressEvent = {
   frame_base64?: string;
 };
 
+type SegmentedOption<T extends string> = {
+  value: T;
+  label: string;
+  dotClass?: string;
+};
+
 const SEVERITY_BADGE: Record<IssueSeverity, "error" | "warning" | "info"> = {
   P0: "error",
   P1: "warning",
@@ -75,13 +76,14 @@ const RECOMMENDED_FIXES: Record<string, string> = {
     "Allowlist verified AI crawlers or serve a clean /llms.txt and Markdown mirror.",
 };
 
+const GAUGE_RADIUS = 26;
+const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
+
 function formatIssueDescription(description: string): string {
   return description
     .replace(/'<a>'/g, "'unnamed link'")
     .replace(/'([^']+)'/g, (_, quoted: string) => {
-      const deduped = quoted
-        .trim()
-        .replace(/\b(.+?)(?:\s+\1)+\b/gi, "$1");
+      const deduped = quoted.trim().replace(/\b(.+?)(?:\s+\1)+\b/gi, "$1");
       const truncated =
         deduped.length > 60 ? `${deduped.slice(0, 60).trimEnd()}...` : deduped;
       return `'${truncated}'`;
@@ -91,11 +93,39 @@ function formatIssueDescription(description: string): string {
 function scoreMeta(score: number | null): {
   variant: "neutral" | "success" | "warning" | "error";
   label: string;
+  stroke: string;
+  topAccentClass: string;
 } {
-  if (score === null) return { variant: "neutral", label: "Pending" };
-  if (score >= 80) return { variant: "success", label: "Agent-Ready" };
-  if (score >= 50) return { variant: "warning", label: "Needs Attention" };
-  return { variant: "error", label: "Critical Blockers" };
+  if (score === null) {
+    return {
+      variant: "neutral",
+      label: "Pending",
+      stroke: "#475569",
+      topAccentClass: "from-transparent via-slate-500/40 to-transparent",
+    };
+  }
+  if (score >= 80) {
+    return {
+      variant: "success",
+      label: "Agent-Ready",
+      stroke: "#34d399",
+      topAccentClass: "from-transparent via-emerald-400/90 to-transparent",
+    };
+  }
+  if (score >= 50) {
+    return {
+      variant: "warning",
+      label: "Needs Attention",
+      stroke: "#fbbf24",
+      topAccentClass: "from-transparent via-amber-400/90 to-transparent",
+    };
+  }
+  return {
+    variant: "error",
+    label: "Critical Blockers",
+    stroke: "#fb7185",
+    topAccentClass: "from-transparent via-rose-400/90 to-transparent",
+  };
 }
 
 function downloadFile(filename: string, content: string, mimeType: string) {
@@ -105,6 +135,111 @@ function downloadFile(filename: string, content: string, mimeType: string) {
   link.download = filename;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+function DarkSegmentedControl<T extends string>({
+  ariaLabel,
+  value,
+  options,
+  onChange,
+  disabled = false,
+}: {
+  ariaLabel: string;
+  value: T;
+  options: SegmentedOption<T>[];
+  onChange: (next: T) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <HStack
+      as="div"
+      role="radiogroup"
+      aria-label={ariaLabel}
+      gap={1}
+      className="inline-flex items-center rounded-lg border border-white/10 bg-zinc-900/90 p-1"
+    >
+      {options.map((opt) => {
+        const isActive = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={isActive}
+            disabled={disabled}
+            onClick={() => onChange(opt.value)}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all disabled:pointer-events-none disabled:opacity-50 ${
+              isActive
+                ? "bg-slate-800 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            {opt.dotClass && (
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${opt.dotClass}`}
+              />
+            )}
+            {opt.label}
+          </button>
+        );
+      })}
+    </HStack>
+  );
+}
+
+function ScoreGaugeRing({
+  score,
+  stroke,
+  label,
+}: {
+  score: number | null;
+  stroke: string;
+  label: string;
+}) {
+  const pct = score === null ? 0 : Math.max(0, Math.min(100, score));
+  const offset = GAUGE_CIRCUMFERENCE * (1 - pct / 100);
+
+  return (
+    <svg
+      width={64}
+      height={64}
+      viewBox="0 0 64 64"
+      role="img"
+      aria-label={`${label}: ${score === null ? "Pending" : `${score} out of 100`}`}
+      className="shrink-0"
+    >
+      <circle
+        cx={32}
+        cy={32}
+        r={GAUGE_RADIUS}
+        fill="none"
+        stroke="rgba(255, 255, 255, 0.08)"
+        strokeWidth={5}
+      />
+      <circle
+        cx={32}
+        cy={32}
+        r={GAUGE_RADIUS}
+        fill="none"
+        stroke={stroke}
+        strokeWidth={5}
+        strokeLinecap="round"
+        strokeDasharray={GAUGE_CIRCUMFERENCE}
+        strokeDashoffset={offset}
+        transform="rotate(-90 32 32)"
+        className="transition-[stroke-dashoffset,stroke] duration-700 ease-out"
+      />
+      <text
+        x="32"
+        y="36"
+        textAnchor="middle"
+        className="fill-slate-100 text-xs font-semibold tabular-nums"
+      >
+        {score === null ? "—" : `${score}%`}
+      </text>
+    </svg>
+  );
 }
 
 const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
@@ -288,6 +423,18 @@ export default function HomePage() {
     });
   };
 
+  const viewportOptions: SegmentedOption<Viewport>[] = [
+    { value: "desktop", label: "Desktop" },
+    { value: "mobile", label: "Mobile" },
+  ];
+
+  const severityOptions: SegmentedOption<SeverityFilter>[] = [
+    { value: "ALL", label: `All (${indexedIssues.length})` },
+    { value: "P0", label: `P0 (${counts.P0})`, dotClass: "bg-rose-400" },
+    { value: "P1", label: `P1 (${counts.P1})`, dotClass: "bg-amber-400" },
+    { value: "P2", label: `P2 (${counts.P2})`, dotClass: "bg-sky-400" },
+  ];
+
   const kpis = [
     {
       title: "Overall Agent-Readiness Score",
@@ -344,132 +491,154 @@ export default function HomePage() {
   return (
     <AppShell height="auto" contentPadding={6}>
       <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
-        <VStack gap={1}>
-          <HStack align="center" gap={2}>
-            <Heading level={1}>AgentView</Heading>
-            <Badge label="AI Agent Auditor" variant="info" />
-          </HStack>
-          <Text color="secondary">
-            Diagnose vision-agent navigation blockers and generate spec-compliant
-            /llms.txt, Markdown mirrors, and schema.org Product JSON-LD.
-          </Text>
-        </VStack>
-
-        <Card padding={4} elevation="low">
-          <VStack gap={3}>
-            <HStack align="end" wrap="wrap" gap={3}>
-              <StackItem size="fill">
-                <TextInput
-                  type="url"
-                  label="Target Page URL"
-                  placeholder="https://example.com/product"
-                  value={urlInput}
-                  onChange={setUrlInput}
-                  onEnter={handleRunAudit}
-                  hasClear
-                  isDisabled={isLoading}
-                  width="100%"
-                />
-              </StackItem>
-
-              <VStack gap={1}>
-                <Text type="label" color="secondary">
-                  Viewport
-                </Text>
-                <SegmentedControl
-                  label="Target viewport"
-                  value={viewport}
-                  onChange={(val) => setViewport(val as Viewport)}
-                  isDisabled={isLoading}
-                >
-                  <SegmentedControlItem value="desktop" label="Desktop" />
-                  <SegmentedControlItem value="mobile" label="Mobile" />
-                </SegmentedControl>
-              </VStack>
-
-              <Button
-                label={isLoading ? "Auditing..." : "Run Agent Audit"}
-                variant="primary"
-                isLoading={isLoading}
-                onClick={handleRunAudit}
-              />
+        {/* Hero Backdrop behind Header + URL Bar */}
+        <VStack gap={5} className="agentview-hero-backdrop">
+          <VStack gap={1}>
+            <HStack align="center" gap={2}>
+              <Heading level={1}>AgentView</Heading>
+              <Badge label="AI Agent Auditor" variant="info" />
             </HStack>
+            <Text color="secondary">
+              Diagnose vision-agent navigation blockers and generate spec-compliant
+              /llms.txt, Markdown mirrors, and schema.org Product JSON-LD.
+            </Text>
+          </VStack>
 
-            {isLoading && (
-              <VStack gap={3}>
-                <VStack gap={1}>
-                  <ProgressBar
-                    label="Live audit progress"
-                    value={progressPercent}
-                    max={100}
-                    hasValueLabel
-                    variant="accent"
+          <Card padding={4} elevation="low">
+            <VStack gap={3}>
+              <HStack align="end" wrap="wrap" gap={3}>
+                <StackItem size="fill">
+                  <TextInput
+                    type="url"
+                    label="Target Page URL"
+                    placeholder="https://example.com/product"
+                    value={urlInput}
+                    onChange={setUrlInput}
+                    onEnter={handleRunAudit}
+                    hasClear
+                    isDisabled={isLoading}
+                    width="100%"
                   />
-                  <Text type="supporting" color="secondary">
-                    {progressMessage || `Scanning ${viewport} viewport...`}
+                </StackItem>
+
+                <VStack gap={1}>
+                  <Text type="label" color="secondary">
+                    Viewport
                   </Text>
+                  <DarkSegmentedControl
+                    ariaLabel="Target viewport"
+                    value={viewport}
+                    options={viewportOptions}
+                    onChange={setViewport}
+                    disabled={isLoading}
+                  />
                 </VStack>
 
-                <Card padding={3} variant="muted" elevation="none">
-                  <VStack gap={2}>
-                    <HStack justify="between" align="center" gap={2}>
+                <button
+                  type="button"
+                  className="uiverse-audit-btn"
+                  disabled={isLoading}
+                  aria-disabled={isLoading}
+                  onClick={handleRunAudit}
+                >
+                  {isLoading ? "Auditing..." : "Run Agent Audit"}
+                </button>
+              </HStack>
+
+              {isLoading && (
+                <VStack gap={3}>
+                  {/* Horizon Pulse Loader */}
+                  <VStack
+                    as="div"
+                    role="status"
+                    aria-live="polite"
+                    className="lumen-loader__panel"
+                  >
+                    <HStack align="center" gap={3} width="100%" justify="between">
                       <HStack align="center" gap={2}>
-                        <Badge label="LIVE" variant="info" />
-                        <Text type="label">Agent Browser View (Live)</Text>
+                        <span aria-hidden="true" className="lumen-loader__dot" />
+                        <span className="font-mono text-xs uppercase tracking-wider text-slate-200">
+                          {progressMessage || `Scanning ${viewport} viewport...`}
+                        </span>
                       </HStack>
-                      <Button
-                        label={isLiveViewExpanded ? "Collapse" : "Expand"}
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setIsLiveViewExpanded((v) => !v)}
-                      />
+                      <span className="font-mono text-xs font-medium tabular-nums text-slate-300">
+                        {progressPercent}%
+                      </span>
                     </HStack>
-
-                    {isLiveViewExpanded && (
-                      <VStack className="max-h-[360px] overflow-y-auto rounded border">
-                        {liveFrameBase64 ? (
-                          <img
-                            src={`data:image/jpeg;base64,${liveFrameBase64}`}
-                            alt="Live agent browser scan frame"
-                            className="w-full object-contain"
-                          />
-                        ) : (
-                          <EmptyState
-                            title="Waiting for first browser frame..."
-                            isCompact
-                          />
-                        )}
-                      </VStack>
-                    )}
                   </VStack>
-                </Card>
-              </VStack>
-            )}
 
-            {errorMessage && (
-              <Banner
-                status="error"
-                title="Audit failed"
-                description={errorMessage}
-                isDismissable
-                onDismiss={() => setErrorMessage(null)}
-              />
-            )}
-          </VStack>
-        </Card>
+                  <Card padding={3} variant="muted" elevation="none">
+                    <VStack gap={2}>
+                      <HStack justify="between" align="center" gap={2}>
+                        <HStack align="center" gap={2}>
+                          <Badge label="LIVE" variant="info" />
+                          <Text type="label">Agent Browser View (Live)</Text>
+                        </HStack>
+                        <Button
+                          label={isLiveViewExpanded ? "Collapse" : "Expand"}
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setIsLiveViewExpanded((v) => !v)}
+                        />
+                      </HStack>
 
+                      {isLiveViewExpanded && (
+                        <VStack className="max-h-[360px] overflow-y-auto rounded border border-white/10">
+                          {liveFrameBase64 ? (
+                            <img
+                              src={`data:image/jpeg;base64,${liveFrameBase64}`}
+                              alt="Live agent browser scan frame"
+                              className="w-full object-contain"
+                            />
+                          ) : (
+                            <EmptyState
+                              title="Waiting for first browser frame..."
+                              isCompact
+                            />
+                          )}
+                        </VStack>
+                      )}
+                    </VStack>
+                  </Card>
+                </VStack>
+              )}
+
+              {errorMessage && (
+                <Banner
+                  status="error"
+                  title="Audit failed"
+                  description={errorMessage}
+                  isDismissable
+                  onDismiss={() => setErrorMessage(null)}
+                />
+              )}
+            </VStack>
+          </Card>
+        </VStack>
+
+        {/* 3 Dark-Graphite KPI Score Cards with Circular Gauge Rings */}
         <Grid columns={{ minWidth: 260, max: 3 }} gap={4}>
           {kpis.map(({ title, subtitle, score }) => {
-            const { variant, label } = scoreMeta(score);
+            const { variant, label, stroke, topAccentClass } = scoreMeta(score);
             return (
-              <Card key={title} padding={4} elevation="low">
-                <VStack gap={3}>
-                  <HStack justify="between" align="center" gap={2}>
-                    <Text type="label" color="secondary">
-                      {title}
-                    </Text>
-                    <Badge label={label} variant={variant} />
-                  </HStack>
+              <VStack
+                key={title}
+                gap={3}
+                className="relative overflow-hidden rounded-xl border border-white/10 bg-[#0d1219] p-5 transition-all hover:-translate-y-0.5 hover:border-slate-500/50"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r ${topAccentClass}`}
+                />
+
+                <HStack justify="between" align="center" gap={2}>
+                  <Text type="label" color="secondary">
+                    {title}
+                  </Text>
+                  <Badge label={label} variant={variant} />
+                </HStack>
+
+                <HStack align="center" justify="between" gap={4}>
                   <HStack align="end" gap={1}>
                     <Heading level={2} type="display-2">
                       {score === null ? "—" : score}
@@ -478,18 +647,14 @@ export default function HomePage() {
                       / 100
                     </Text>
                   </HStack>
-                  <ProgressBar
-                    label={title}
-                    isLabelHidden
-                    value={score ?? 0}
-                    max={100}
-                    variant={variant}
-                  />
-                  <Text type="supporting" color="secondary">
-                    {subtitle}
-                  </Text>
-                </VStack>
-              </Card>
+
+                  <ScoreGaugeRing score={score} stroke={stroke} label={title} />
+                </HStack>
+
+                <Text type="supporting" color="secondary">
+                  {subtitle}
+                </Text>
+              </VStack>
             );
           })}
         </Grid>
@@ -500,12 +665,15 @@ export default function HomePage() {
               title="Ready to audit a page"
               description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to watch the live scan and generate AI-ready artifacts."
               actions={
-                <Button
-                  label="Run Agent Audit"
-                  variant="primary"
+                <button
+                  type="button"
+                  className="uiverse-audit-btn"
+                  disabled={isLoading}
+                  aria-disabled={isLoading}
                   onClick={handleRunAudit}
-                  isLoading={isLoading}
-                />
+                >
+                  {isLoading ? "Auditing..." : "Run Agent Audit"}
+                </button>
               }
             />
           </Card>
@@ -576,14 +744,12 @@ export default function HomePage() {
                         <HStack justify="between" align="center">
                           <Heading level={3}>Original Screenshot</Heading>
                           <Badge
-                            label={
-                              viewport === "desktop" ? "1440px" : "390px"
-                            }
+                            label={viewport === "desktop" ? "1440px" : "390px"}
                             variant="neutral"
                           />
                         </HStack>
                         {auditResult.original_image_base64 ? (
-                          <VStack className="max-h-[480px] overflow-y-auto rounded border">
+                          <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
                             <img
                               src={`data:image/png;base64,${auditResult.original_image_base64}`}
                               alt="Original captured page screenshot"
@@ -609,7 +775,7 @@ export default function HomePage() {
                             <Badge label={`P2: ${counts.P2}`} variant="info" />
                           </HStack>
                         </HStack>
-                        <VStack className="max-h-[480px] overflow-y-auto rounded border">
+                        <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
                           <img
                             src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
                             alt="Computer-vision annotated screenshot showing agent issues"
@@ -633,17 +799,12 @@ export default function HomePage() {
                       </Text>
                     </VStack>
 
-                    <SegmentedControl
-                      label="Filter issues by severity"
+                    <DarkSegmentedControl
+                      ariaLabel="Filter issues by severity"
                       value={severityFilter}
-                      onChange={(val) => setSeverityFilter(val as SeverityFilter)}
-                      size="sm"
-                    >
-                      <SegmentedControlItem value="ALL" label={`All (${indexedIssues.length})`} />
-                      <SegmentedControlItem value="P0" label={`P0 (${counts.P0})`} />
-                      <SegmentedControlItem value="P1" label={`P1 (${counts.P1})`} />
-                      <SegmentedControlItem value="P2" label={`P2 (${counts.P2})`} />
-                    </SegmentedControl>
+                      options={severityOptions}
+                      onChange={setSeverityFilter}
+                    />
                   </HStack>
 
                   <Table
