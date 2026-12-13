@@ -21,6 +21,10 @@ import {
 import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { FlickeringGrid } from "@/components/ui/flickering-grid";
+import { NumberTicker } from "@/components/ui/number-ticker";
+import { Ripple } from "@/components/ui/ripple";
+import { TypingAnimation } from "@/components/ui/typing-animation";
 import type {
   AuditResponse,
   IssueSeverity,
@@ -30,6 +34,12 @@ import type {
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+const EXAMPLE_URLS = [
+  "https://stripe.com/en-ca",
+  "https://linear.app",
+  "https://vercel.com",
+];
 
 type AuditTab = "vision" | "artifacts";
 type SeverityFilter = "ALL" | IssueSeverity;
@@ -293,7 +303,8 @@ const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
 export default function HomePage() {
   const eventSourceRef = useRef<EventSource | null>(null);
 
-  const [urlInput, setUrlInput] = useState("https://example.com");
+  const [urlInput, setUrlInput] = useState("");
+  const [isUrlFocused, setIsUrlFocused] = useState(false);
   const [viewport, setViewport] = useState<Viewport>("desktop");
   const [activeTab, setActiveTab] = useState<AuditTab>("vision");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("ALL");
@@ -489,7 +500,35 @@ export default function HomePage() {
     : [];
 
   return (
-    <AppShell height="auto" contentPadding={6}>
+    <AppShell height="auto" contentPadding={6} className="agentview-shell">
+      {/* Dynamic Ambient Background: FlickeringGrid when idle, Ripple while processing */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 -z-10 overflow-hidden"
+      >
+        <div
+          className={`absolute inset-0 transition-opacity duration-500 ${
+            isLoading ? "opacity-0" : "opacity-100"
+          }`}
+        >
+          <FlickeringGrid
+            className="h-full w-full"
+            maxOpacity={0.12}
+            flickerChance={0.2}
+            color="#64748b"
+          />
+        </div>
+        <div
+          className={`absolute inset-0 transition-opacity duration-500 ${
+            isLoading ? "opacity-55" : "opacity-0"
+          }`}
+        >
+          {isLoading && (
+            <Ripple mainCircleSize={220} mainCircleOpacity={0.18} numCircles={7} />
+          )}
+        </div>
+      </div>
+
       <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
         {/* Hero Backdrop behind Header + URL Bar */}
         <VStack gap={5} className="agentview-hero-backdrop">
@@ -508,17 +547,41 @@ export default function HomePage() {
             <VStack gap={3}>
               <HStack align="end" wrap="wrap" gap={3}>
                 <StackItem size="fill">
-                  <TextInput
-                    type="url"
-                    label="Target Page URL"
-                    placeholder="https://example.com/product"
-                    value={urlInput}
-                    onChange={setUrlInput}
-                    onEnter={handleRunAudit}
-                    hasClear
-                    isDisabled={isLoading}
-                    width="100%"
-                  />
+                  <div
+                    className="relative w-full"
+                    onFocusCapture={() => setIsUrlFocused(true)}
+                    onBlurCapture={() => setIsUrlFocused(false)}
+                  >
+                    <TextInput
+                      type="url"
+                      label="Target Page URL"
+                      placeholder={
+                        isUrlFocused ? "https://example.com/product" : ""
+                      }
+                      value={urlInput}
+                      onChange={setUrlInput}
+                      onEnter={handleRunAudit}
+                      hasClear
+                      isDisabled={isLoading}
+                      width="100%"
+                    />
+                    {!isUrlFocused && !urlInput && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-3 bottom-0 flex h-[38px] items-center overflow-hidden"
+                      >
+                        <TypingAnimation
+                          words={EXAMPLE_URLS}
+                          loop
+                          startOnView={false}
+                          typeSpeed={65}
+                          deleteSpeed={35}
+                          pauseDelay={1600}
+                          className="text-sm leading-none tracking-normal text-slate-400"
+                        />
+                      </div>
+                    )}
+                  </div>
                 </StackItem>
 
                 <VStack gap={1}>
@@ -547,7 +610,7 @@ export default function HomePage() {
 
               {isLoading && (
                 <VStack gap={3}>
-                  {/* Horizon Pulse Loader */}
+                  {/* Horizon Pulse Loader + NumberTicker */}
                   <VStack
                     as="div"
                     role="status"
@@ -561,8 +624,12 @@ export default function HomePage() {
                           {progressMessage || `Scanning ${viewport} viewport...`}
                         </span>
                       </HStack>
-                      <span className="font-mono text-xs font-medium tabular-nums text-slate-300">
-                        {progressPercent}%
+                      <span className="inline-flex items-center font-mono text-xs font-medium tabular-nums text-slate-300">
+                        <NumberTicker
+                          value={progressPercent}
+                          className="font-mono text-xs font-medium !text-slate-300"
+                        />
+                        %
                       </span>
                     </HStack>
                   </VStack>
