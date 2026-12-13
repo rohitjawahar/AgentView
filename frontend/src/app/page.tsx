@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -40,11 +40,53 @@ type AuditTab = "vision" | "artifacts";
 type SeverityFilter = "ALL" | IssueSeverity;
 type IndexedIssue = VisualIssue & { id: string };
 
+type StreamProgressEvent = {
+  stage?: string;
+  percent?: number;
+  message?: string;
+  scroll_y?: number;
+  frame_base64?: string;
+};
+
 const SEVERITY_BADGE: Record<IssueSeverity, "error" | "warning" | "info"> = {
   P0: "error",
   P1: "warning",
   P2: "info",
 };
+
+const CATEGORY_LABELS: Record<string, string> = {
+  low_contrast: "Low Contrast",
+  tiny_click_target: "Small Click Target",
+  visual_occlusion: "Blocked by Overlay",
+  unlabeled_icon_button: "Unlabeled Button",
+  agent_blocked: "Bot / WAF Block",
+};
+
+const RECOMMENDED_FIXES: Record<string, string> = {
+  low_contrast:
+    "Darken text or add a solid/scrim background to reach at least 4.5:1 WCAG contrast.",
+  tiny_click_target:
+    "Increase button/link padding so the clickable area is at least 32×32px.",
+  visual_occlusion:
+    "Move or auto-dismiss the sticky banner/modal so it doesn't overlap interactive controls.",
+  unlabeled_icon_button:
+    "Add a clear aria-label or visible text so AI agents know what this control does.",
+  agent_blocked:
+    "Allowlist verified AI crawlers or serve a clean /llms.txt and Markdown mirror.",
+};
+
+function formatIssueDescription(description: string): string {
+  return description
+    .replace(/'<a>'/g, "'unnamed link'")
+    .replace(/'([^']+)'/g, (_, quoted: string) => {
+      const deduped = quoted
+        .trim()
+        .replace(/\b(.+?)(?:\s+\1)+\b/gi, "$1");
+      const truncated =
+        deduped.length > 60 ? `${deduped.slice(0, 60).trimEnd()}...` : deduped;
+      return `'${truncated}'`;
+    });
+}
 
 function scoreMeta(score: number | null): {
   variant: "neutral" | "success" | "warning" | "error";
@@ -69,7 +111,7 @@ const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
   {
     key: "severity",
     header: "Severity",
-    width: pixel(104),
+    width: pixel(96),
     renderCell: (row) => (
       <Badge label={row.severity} variant={SEVERITY_BADGE[row.severity]} />
     ),
@@ -77,32 +119,45 @@ const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
   {
     key: "category",
     header: "Category",
-    width: pixel(210),
+    width: pixel(170),
     renderCell: (row) => (
-      <Text type="code" size="sm">
-        {row.category}
+      <Text weight="medium">
+        {CATEGORY_LABELS[row.category] ?? row.category.replace(/_/g, " ")}
       </Text>
     ),
   },
   {
     key: "description",
     header: "Agent Impact",
-    width: proportional(1),
-    renderCell: (row) => <Text>{row.description}</Text>,
+    width: proportional(1.2),
+    renderCell: (row) => (
+      <VStack gap={0.5}>
+        <Text>{formatIssueDescription(row.description)}</Text>
+        {row.bbox.length >= 4 && (
+          <Text type="supporting" color="secondary" size="sm" hasTabularNumbers>
+            Position: x={row.bbox[0]}, y={row.bbox[1]} ({row.bbox[2]}×
+            {row.bbox[3]}px)
+          </Text>
+        )}
+      </VStack>
+    ),
   },
   {
-    key: "bbox",
-    header: "Bounding Box [x, y, w, h]",
-    width: pixel(190),
+    key: "recommended_fix",
+    header: "Recommended Fix",
+    width: proportional(1),
     renderCell: (row) => (
-      <Text type="code" size="sm" hasTabularNumbers>
-        [{row.bbox.join(", ")}]
+      <Text color="secondary">
+        {RECOMMENDED_FIXES[row.category] ??
+          "Inspect and adjust this element for reliable AI agent interaction."}
       </Text>
     ),
   },
 ];
 
 export default function HomePage() {
+  const eventSourceRef = useRef<EventSource | null>(null);
+
   const [urlInput, setUrlInput] = useState("https://example.com");
   const [viewport, setViewport] = useState<Viewport>("desktop");
   const [activeTab, setActiveTab] = useState<AuditTab>("vision");
@@ -110,9 +165,21 @@ export default function HomePage() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
+  const [progressPercent, setProgressPercent] = useState(0);
+  const [progressMessage, setProgressMessage] = useState("");
+  const [liveFrameBase64, setLiveFrameBase64] = useState<string | null>(null);
+  const [isLiveViewExpanded, setIsLiveViewExpanded] = useState(true);
+  const [areScreenshotsExpanded, setAreScreenshotsExpanded] = useState(true);
+
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [auditResult, setAuditResult] = useState<AuditResponse | null>(null);
   const [auditedUrl, setAuditedUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      eventSourceRef.current?.close();
+    };
+  }, []);
 
   const indexedIssues: IndexedIssue[] = (auditResult?.issues ?? []).map(
     (issue, idx) => ({ ...issue, id: `${issue.severity}-${issue.category}-${idx}` })
@@ -127,17 +194,22 @@ export default function HomePage() {
       ? indexedIssues
       : indexedIssues.filter((i) => i.severity === severityFilter);
 
+  const blockedIssue = indexedIssues.find((i) => i.category === "agent_blocked");
+
   const handleCopy = async (key: string, content: string) => {
     try {
       await navigator.clipboard.writeText(content);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+      window.setTimeout(
+        () => setCopiedKey((cur) => (cur === key ? null : cur)),
+        1800
+      );
     } catch {
       setCopiedKey(null);
     }
   };
 
-  const handleRunAudit = async () => {
+  const handleRunAudit = () => {
     const trimmed = urlInput.trim();
     if (!trimmed) {
       setErrorMessage("Please enter a valid public HTTP(S) URL to audit.");
@@ -148,31 +220,72 @@ export default function HomePage() {
       ? trimmed
       : `https://${trimmed}`;
 
+    eventSourceRef.current?.close();
     setIsLoading(true);
     setErrorMessage(null);
+    setProgressPercent(5);
+    setProgressMessage("Connecting to AgentView live audit stream...");
+    setLiveFrameBase64(null);
+    setIsLiveViewExpanded(true);
 
-    try {
-      const response = await fetch(`${API_BASE_URL}/api/audit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: normalizedUrl, viewport }),
-      });
+    const streamUrl = `${API_BASE_URL}/api/audit/stream?url=${encodeURIComponent(
+      normalizedUrl
+    )}&viewport=${encodeURIComponent(viewport)}`;
+    const es = new EventSource(streamUrl);
+    eventSourceRef.current = es;
 
-      if (!response.ok) {
-        const err = (await response.json().catch(() => ({}))) as { detail?: string };
-        throw new Error(err.detail ?? `Audit failed with status ${response.status}.`);
+    es.addEventListener("progress", (event) => {
+      try {
+        const data = JSON.parse(
+          (event as MessageEvent).data
+        ) as StreamProgressEvent;
+        if (typeof data.percent === "number") {
+          setProgressPercent(data.percent);
+        }
+        if (data.message) {
+          setProgressMessage(data.message);
+        }
+        if (data.frame_base64) {
+          setLiveFrameBase64(data.frame_base64);
+        }
+      } catch {
+        // Ignore malformed progress chunks
       }
+    });
 
-      setAuditResult((await response.json()) as AuditResponse);
-      setAuditedUrl(normalizedUrl);
-      setSeverityFilter("ALL");
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : "Unable to connect to the AgentView API."
-      );
-    } finally {
+    es.addEventListener("complete", (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as AuditResponse;
+        setAuditResult(data);
+        setAuditedUrl(normalizedUrl);
+        setSeverityFilter("ALL");
+        setProgressPercent(100);
+        setProgressMessage("Audit complete.");
+      } catch {
+        setErrorMessage("Received an invalid audit response from the server.");
+      } finally {
+        es.close();
+        eventSourceRef.current = null;
+        setIsLoading(false);
+      }
+    });
+
+    es.addEventListener("error", (event) => {
+      const rawData = (event as MessageEvent).data;
+      let detail = "Unable to connect to the AgentView live audit stream.";
+      if (typeof rawData === "string" && rawData) {
+        try {
+          const parsed = JSON.parse(rawData) as { detail?: string };
+          if (parsed.detail) detail = parsed.detail;
+        } catch {
+          detail = rawData;
+        }
+      }
+      es.close();
+      eventSourceRef.current = null;
+      setErrorMessage(detail);
       setIsLoading(false);
-    }
+    });
   };
 
   const kpis = [
@@ -283,16 +396,53 @@ export default function HomePage() {
             </HStack>
 
             {isLoading && (
-              <VStack gap={1}>
-                <ProgressBar
-                  label="Running Playwright render, OpenCV/EasyOCR vision checks, and metadata extraction"
-                  isIndeterminate
-                  variant="accent"
-                />
-                <Text type="supporting" color="secondary">
-                  Capturing {viewport} viewport screenshot, running visual legibility
-                  checks, and generating structured artifacts...
-                </Text>
+              <VStack gap={3}>
+                <VStack gap={1}>
+                  <ProgressBar
+                    label="Live audit progress"
+                    value={progressPercent}
+                    max={100}
+                    hasValueLabel
+                    variant="accent"
+                  />
+                  <Text type="supporting" color="secondary">
+                    {progressMessage || `Scanning ${viewport} viewport...`}
+                  </Text>
+                </VStack>
+
+                <Card padding={3} variant="muted" elevation="none">
+                  <VStack gap={2}>
+                    <HStack justify="between" align="center" gap={2}>
+                      <HStack align="center" gap={2}>
+                        <Badge label="LIVE" variant="info" />
+                        <Text type="label">Agent Browser View (Live)</Text>
+                      </HStack>
+                      <Button
+                        label={isLiveViewExpanded ? "Collapse" : "Expand"}
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setIsLiveViewExpanded((v) => !v)}
+                      />
+                    </HStack>
+
+                    {isLiveViewExpanded && (
+                      <VStack className="max-h-[360px] overflow-y-auto rounded border">
+                        {liveFrameBase64 ? (
+                          <img
+                            src={`data:image/jpeg;base64,${liveFrameBase64}`}
+                            alt="Live agent browser scan frame"
+                            className="w-full object-contain"
+                          />
+                        ) : (
+                          <EmptyState
+                            title="Waiting for first browser frame..."
+                            isCompact
+                          />
+                        )}
+                      </VStack>
+                    )}
+                  </VStack>
+                </Card>
               </VStack>
             )}
 
@@ -348,7 +498,7 @@ export default function HomePage() {
           <Card padding={6} elevation="none">
             <EmptyState
               title="Ready to audit a page"
-              description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to inspect visual blockers and generate AI-ready artifacts."
+              description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to watch the live scan and generate AI-ready artifacts."
               actions={
                 <Button
                   label="Run Agent Audit"
@@ -361,6 +511,14 @@ export default function HomePage() {
           </Card>
         ) : (
           <VStack gap={4}>
+            {blockedIssue && (
+              <Banner
+                status="error"
+                title="Automated / AI Agent Access Blocked (P0)"
+                description={blockedIssue.description}
+              />
+            )}
+
             <HStack justify="between" align="center" wrap="wrap" gap={2}>
               <TabList
                 value={activeTab}
@@ -395,46 +553,73 @@ export default function HomePage() {
 
             {activeTab === "vision" && (
               <VStack gap={5}>
-                <Grid columns={{ minWidth: 340, max: 2 }} gap={4}>
-                  <Card padding={4} elevation="low">
-                    <VStack gap={3}>
-                      <HStack justify="between" align="center">
-                        <Heading level={3}>Original Screenshot</Heading>
-                        <Badge
-                          label={viewport === "desktop" ? "1440×900" : "390×844"}
-                          variant="neutral"
-                        />
-                      </HStack>
-                      {auditResult.original_image_base64 ? (
-                        <img
-                          src={`data:image/png;base64,${auditResult.original_image_base64}`}
-                          alt="Original captured page screenshot"
-                          className="w-full rounded border object-contain"
-                        />
-                      ) : (
-                        <EmptyState title="Original screenshot unavailable" isCompact />
-                      )}
-                    </VStack>
-                  </Card>
+                <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                  <Text type="label" color="secondary">
+                    Full-Page Visual Comparison (capped at 3600px, scrollable)
+                  </Text>
+                  <Button
+                    label={
+                      areScreenshotsExpanded
+                        ? "Collapse Screenshots"
+                        : "Expand Screenshots"
+                    }
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setAreScreenshotsExpanded((v) => !v)}
+                  />
+                </HStack>
 
-                  <Card padding={4} elevation="low">
-                    <VStack gap={3}>
-                      <HStack justify="between" align="center" wrap="wrap" gap={2}>
-                        <Heading level={3}>CV-Annotated Agent View</Heading>
-                        <HStack gap={1}>
-                          <Badge label={`P0: ${counts.P0}`} variant="error" />
-                          <Badge label={`P1: ${counts.P1}`} variant="warning" />
-                          <Badge label={`P2: ${counts.P2}`} variant="info" />
+                {areScreenshotsExpanded && (
+                  <Grid columns={{ minWidth: 340, max: 2 }} gap={4}>
+                    <Card padding={4} elevation="low">
+                      <VStack gap={3}>
+                        <HStack justify="between" align="center">
+                          <Heading level={3}>Original Screenshot</Heading>
+                          <Badge
+                            label={
+                              viewport === "desktop" ? "1440px" : "390px"
+                            }
+                            variant="neutral"
+                          />
                         </HStack>
-                      </HStack>
-                      <img
-                        src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
-                        alt="Computer-vision annotated screenshot showing agent issues"
-                        className="w-full rounded border object-contain"
-                      />
-                    </VStack>
-                  </Card>
-                </Grid>
+                        {auditResult.original_image_base64 ? (
+                          <VStack className="max-h-[480px] overflow-y-auto rounded border">
+                            <img
+                              src={`data:image/png;base64,${auditResult.original_image_base64}`}
+                              alt="Original captured page screenshot"
+                              className="w-full object-contain"
+                            />
+                          </VStack>
+                        ) : (
+                          <EmptyState
+                            title="Original screenshot unavailable"
+                            isCompact
+                          />
+                        )}
+                      </VStack>
+                    </Card>
+
+                    <Card padding={4} elevation="low">
+                      <VStack gap={3}>
+                        <HStack justify="between" align="center" wrap="wrap" gap={2}>
+                          <Heading level={3}>CV-Annotated Agent View</Heading>
+                          <HStack gap={1}>
+                            <Badge label={`P0: ${counts.P0}`} variant="error" />
+                            <Badge label={`P1: ${counts.P1}`} variant="warning" />
+                            <Badge label={`P2: ${counts.P2}`} variant="info" />
+                          </HStack>
+                        </HStack>
+                        <VStack className="max-h-[480px] overflow-y-auto rounded border">
+                          <img
+                            src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
+                            alt="Computer-vision annotated screenshot showing agent issues"
+                            className="w-full object-contain"
+                          />
+                        </VStack>
+                      </VStack>
+                    </Card>
+                  </Grid>
+                )}
 
                 <Divider />
 
@@ -444,7 +629,7 @@ export default function HomePage() {
                       <Heading level={2}>Detected Visual Issues</Heading>
                       <Text type="supporting" color="secondary">
                         Prioritized navigation blockers detected across DOM geometry,
-                        WCAG contrast, and OCR legibility.
+                        WCAG contrast, OCR legibility, and WAF/bot access checks.
                       </Text>
                     </VStack>
 
