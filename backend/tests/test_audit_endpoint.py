@@ -131,7 +131,9 @@ def test_post_api_audit_end_to_end(
         0.5 * data["visual_score"] + 0.5 * data["comprehension_score"]
     )
 
-    # Verify annotated screenshot is a valid 1440x900 PNG
+    # Verify both original and annotated screenshots are valid 1440x900 PNGs
+    original_decoded = decode_screenshot(base64.b64decode(data["original_image_base64"]))
+    assert original_decoded.shape[:2] == (900, 1440)
     decoded = decode_screenshot(base64.b64decode(data["annotated_image_base64"]))
     assert decoded.shape[:2] == (900, 1440)
 

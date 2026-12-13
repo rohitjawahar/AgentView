@@ -24,6 +24,7 @@ export interface AuditResponse {
   overall_score: number;
   visual_score: number;
   comprehension_score: number;
+  original_image_base64: string;
   annotated_image_base64: string;
   issues: VisualIssue[];
   artifacts: AgentArtifacts;

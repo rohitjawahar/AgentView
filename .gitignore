@@ -62,6 +62,9 @@ playwright/.auth/
 traces/
 *.zip
 
+# Logs
+*.log
+
 # OS & Editor
 .DS_Store
 Thumbs.db

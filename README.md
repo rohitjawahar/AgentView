@@ -59,29 +59,37 @@ Teams currently have no unified diagnostic tool to measure how "agent-ready" the
 AgentView/
 ├── backend/                 # Python 3.11+ FastAPI service (Playwright, OpenCV, EasyOCR, BS4/lxml)
 │   ├── app/
-│   │   ├── main.py          # FastAPI entrypoint & /api/health
-│   │   └── schemas.py       # Pydantic request/response contracts
-│   ├── tests/               # Pytest suite
+│   │   ├── main.py          # FastAPI entrypoint (GET /api/health, POST /api/audit)
+│   │   ├── schemas.py       # Pydantic request/response contracts
+│   │   └── services/        # crawler.py, vision_audit.py, standards.py, generator.py, scorer.py
+│   ├── tests/               # Pytest unit, offline fixture, and Playwright integration tests
+│   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── requirements.txt
-├── frontend/                # Next.js App Router (TypeScript + Tailwind CSS)
+├── frontend/                # Next.js App Router (React 19, TypeScript, Meta Astryx, Tailwind CSS)
 │   ├── src/
-│   │   ├── app/             # App Router pages & layouts
+│   │   ├── app/             # App Router layout & page entrypoints
+│   │   ├── components/      # AstryxThemeProvider & AgentViewDashboard
 │   │   └── types/           # TypeScript API contracts
+│   ├── Dockerfile
 │   └── package.json
+├── docker-compose.yml       # One-command full-stack container orchestration
 ├── .gitignore
 └── README.md
 ```
 
 ---
 
-## 6. Setup Instructions
+## 6. Setup & Local Run Instructions
 
 ### Prerequisites
-- **Python 3.11+** (recommended: 3.11 or 3.12 for prebuilt EasyOCR/PyTorch wheels; 3.11+ supported)
-- **Node.js 20+** and **npm** (for the Next.js frontend)
+- **Python 3.11+**
+- **Node.js 20+** and **npm**
+- *(Optional)* **Docker Desktop** / Docker Compose for containerized startup
 
-### Backend Setup (`backend/`)
+### Run Locally (Two Terminals)
+
+#### Terminal 1 — Backend API (`http://localhost:8000`)
 
 ```bash
 cd backend
@@ -93,40 +101,45 @@ python -m venv .venv
 # macOS / Linux:
 # source .venv/bin/activate
 
-# 2. Install Python dependencies
+# 2. Install Python dependencies & Playwright Chromium
 pip install -r requirements.txt
-
-# 3. Install Playwright Chromium browser binaries
 playwright install chromium
 
-# 4. Run the FastAPI development server
+# 3. Start the FastAPI server
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-Verify the backend is healthy:
+Verify the backend health endpoint and run tests:
 ```bash
 curl http://localhost:8000/api/health
 # {"status":"ok","service":"agentview-api","version":"0.1.0"}
+
+pytest -v
 ```
 
-Run backend tests:
-```bash
-pytest
-```
-
-### Frontend Setup (`frontend/`)
+#### Terminal 2 — Frontend Dashboard (`http://localhost:3000`)
 
 ```bash
 cd frontend
 
-# 1. Configure environment variables (optional; defaults to http://localhost:8000)
+# 1. Configure API URL (optional; defaults to http://localhost:8000)
 cp .env.example .env.local
 
-# 2. Install Node dependencies
+# 2. Install dependencies & verify production build
 npm install
+npm run build
 
 # 3. Start the Next.js development server
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open [http://localhost:3000](http://localhost:3000) in your browser, enter any public URL, choose **Desktop** or **Mobile**, and click **Run Agent Audit**.
+
+### Run with Docker Compose
+
+```bash
+docker compose up --build
+```
+
+- Frontend dashboard: [http://localhost:3000](http://localhost:3000)
+- Backend API & OpenAPI docs: [http://localhost:8000/docs](http://localhost:8000/docs)

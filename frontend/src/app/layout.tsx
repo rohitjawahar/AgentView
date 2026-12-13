@@ -1,5 +1,10 @@
 import type { Metadata } from "next";
+import "@astryxdesign/core/reset.css";
+import "@astryxdesign/core/astryx.css";
+import "@astryxdesign/theme-neutral/theme.css";
+import "@astryxdesign/theme-neutral/fonts.css";
 import "./globals.css";
+import { AstryxThemeProvider } from "@/components/AstryxThemeProvider";
 
 export const metadata: Metadata = {
   title: "AgentView — AI Agent Visual & Comprehension Auditor",
@@ -14,7 +19,9 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen">{children}</body>
+      <body>
+        <AstryxThemeProvider>{children}</AstryxThemeProvider>
+      </body>
     </html>
   );
 }

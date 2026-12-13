@@ -79,6 +79,10 @@ class AuditResponse(BaseModel):
         le=100,
         description="Product Fact Extraction Score (0-100).",
     )
+    original_image_base64: str = Field(
+        default="",
+        description="Base64-encoded original PNG screenshot captured prior to CV annotation.",
+    )
     annotated_image_base64: str = Field(
         ...,
         description="Base64-encoded PNG screenshot annotated with detected issue bounding boxes.",

@@ -1,6 +1,7 @@
 """FastAPI application entrypoint for AgentView."""
 
 import asyncio
+import base64
 import os
 
 from fastapi import FastAPI, HTTPException
@@ -84,10 +85,13 @@ async def audit_url(request: AuditRequest) -> AuditResponse:
         standards=standards_result,
     )
 
+    original_image_base64 = base64.b64encode(crawl_result.screenshot_bytes).decode("ascii")
+
     return AuditResponse(
         overall_score=scores.overall_score,
         visual_score=scores.visual_score,
         comprehension_score=scores.comprehension_score,
+        original_image_base64=original_image_base64,
         annotated_image_base64=vision_result.annotated_image_base64,
         issues=vision_result.issues,
         artifacts=artifacts,
