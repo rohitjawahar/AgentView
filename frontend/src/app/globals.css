@@ -162,7 +162,11 @@ body {
     opacity: 0.9;
   }
 
-  .live-frame-glide {
+  .live-frame-glide,
+  .splash-core,
+  .splash-shades,
+  .splash-lens-scan,
+  .splash-wordmark {
     animation: none;
   }
 }
@@ -213,4 +217,79 @@ body {
 .live-frame-glide {
   animation: frameGlide 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
   will-change: transform, opacity, filter;
+}
+
+/* Agent Shades Startup Splash Animations */
+@keyframes coreFadeUp {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes shadesDrop {
+  0% {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes lensScan {
+  0% {
+    opacity: 0;
+    transform: translateY(0);
+  }
+  15% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  50% {
+    opacity: 1;
+    transform: translateY(7px);
+  }
+  85% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(0);
+  }
+}
+
+@keyframes agentTextIn {
+  0% {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.splash-core {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: coreFadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.splash-shades {
+  animation: shadesDrop 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both;
+}
+
+.splash-lens-scan {
+  animation: lensScan 1.05s ease-in-out 0.25s both;
+}
+
+.splash-wordmark {
+  animation: agentTextIn 0.75s cubic-bezier(0.22, 1, 0.36, 1) 0.25s both;
 }

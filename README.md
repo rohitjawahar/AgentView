@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/agentview-logo.svg" alt="AgentView Logo" width="320" /></p>
+
 # AgentView — Product Requirements Document (PRD)
 
 > **One-line summary:** AgentView audits any public web page through the eyes of vision-based AI agents and LLM crawlers, scoring visual legibility and structured fact extraction while generating ready-to-ship `/llms.txt`, Markdown mirror, and JSON-LD `Product` artifacts.

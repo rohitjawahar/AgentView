@@ -249,6 +249,180 @@ function ScoreGaugeRing({
   );
 }
 
+function AgentViewWordmark() {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width={180}
+      height={44}
+      viewBox="6 6 196 44"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <path
+        d="M28 8L46 48H38.5L34.5 38.5H21.5L17.5 48H10L28 8ZM23.8 32.5H32.2L28 21.5L23.8 32.5Z"
+        fill="#F8FAFC"
+      />
+      <rect
+        x="13"
+        y="20"
+        width="13.5"
+        height="9"
+        rx="2.5"
+        fill="#0B151E"
+        stroke="#38BDF8"
+        strokeWidth="2"
+      />
+      <rect
+        x="29.5"
+        y="20"
+        width="13.5"
+        height="9"
+        rx="2.5"
+        fill="#0B151E"
+        stroke="#38BDF8"
+        strokeWidth="2"
+      />
+      <line x1="26.5" y1="24" x2="29.5" y2="24" stroke="#38BDF8" strokeWidth="2" />
+      <line
+        x1="16"
+        y1="22.5"
+        x2="21"
+        y2="22.5"
+        stroke="#BAE6FD"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+      <line
+        x1="32.5"
+        y1="22.5"
+        x2="37.5"
+        y2="22.5"
+        stroke="#BAE6FD"
+        strokeWidth="1.2"
+        strokeLinecap="round"
+      />
+      <text
+        x="52"
+        y="42"
+        fill="#E2E8F0"
+        fontFamily="system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+        fontSize="27"
+        fontWeight="700"
+        letterSpacing="-0.8"
+      >
+        gent<tspan fill="#38BDF8">View</tspan>
+      </text>
+    </svg>
+  );
+}
+
+function StartupSplash({ phase }: { phase: "visible" | "fading" }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={`fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-[#070a0f] transition-all duration-[400ms] ease-out ${
+        phase === "fading"
+          ? "pointer-events-none scale-[1.02] opacity-0 blur-sm"
+          : "scale-100 opacity-100 blur-0"
+      }`}
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={290}
+        height={78}
+        viewBox="0 0 210 56"
+        fill="none"
+      >
+        <defs>
+          <clipPath id="lensClip">
+            <rect x="13" y="20" width="13.5" height="9" rx="2.5" />
+            <rect x="29.5" y="20" width="13.5" height="9" rx="2.5" />
+          </clipPath>
+        </defs>
+
+        <path
+          className="splash-core"
+          d="M28 8L46 48H38.5L34.5 38.5H21.5L17.5 48H10L28 8ZM23.8 32.5H32.2L28 21.5L23.8 32.5Z"
+          fill="#F8FAFC"
+        />
+
+        <g className="splash-shades">
+          <rect
+            x="13"
+            y="20"
+            width="13.5"
+            height="9"
+            rx="2.5"
+            fill="#0B151E"
+            stroke="#38BDF8"
+            strokeWidth="2"
+          />
+          <rect
+            x="29.5"
+            y="20"
+            width="13.5"
+            height="9"
+            rx="2.5"
+            fill="#0B151E"
+            stroke="#38BDF8"
+            strokeWidth="2"
+          />
+          <line x1="26.5" y1="24" x2="29.5" y2="24" stroke="#38BDF8" strokeWidth="2" />
+          <line
+            x1="16"
+            y1="22.5"
+            x2="21"
+            y2="22.5"
+            stroke="#BAE6FD"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+          />
+          <line
+            x1="32.5"
+            y1="22.5"
+            x2="37.5"
+            y2="22.5"
+            stroke="#BAE6FD"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+          />
+          <g clipPath="url(#lensClip)">
+            <line
+              className="splash-lens-scan"
+              x1="12"
+              y1="21"
+              x2="44"
+              y2="21"
+              stroke="#BAE6FD"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+            />
+          </g>
+        </g>
+
+        <text
+          className="splash-wordmark"
+          x="52"
+          y="42"
+          fill="#E2E8F0"
+          fontFamily="system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
+          fontSize="27"
+          fontWeight="700"
+          letterSpacing="-0.8"
+        >
+          gent<tspan fill="#38BDF8">View</tspan>
+        </text>
+      </svg>
+
+      <span className="splash-wordmark font-mono text-xs uppercase tracking-[0.28em] text-slate-400">
+        AI AGENT AUDITOR
+      </span>
+    </div>
+  );
+}
+
 const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
   {
     key: "severity",
@@ -316,9 +490,24 @@ export default function HomePage() {
   const [isLiveViewExpanded, setIsLiveViewExpanded] = useState(true);
   const [areScreenshotsExpanded, setAreScreenshotsExpanded] = useState(true);
 
+  const [splashPhase, setSplashPhase] = useState<"visible" | "fading" | "hidden">("visible");
+
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [auditResult, setAuditResult] = useState<AuditResponse | null>(null);
   const [auditedUrl, setAuditedUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setSplashPhase("hidden");
+      return;
+    }
+    const fadeTimer = window.setTimeout(() => setSplashPhase("fading"), 1400);
+    const hideTimer = window.setTimeout(() => setSplashPhase("hidden"), 1800);
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -511,6 +700,8 @@ export default function HomePage() {
 
   return (
     <>
+      {splashPhase !== "hidden" && <StartupSplash phase={splashPhase} />}
+
       {/* Dynamic Ambient Background (z-[1] sits above dark body canvas, behind z-[2] UI) */}
       <div
         aria-hidden="true"
@@ -539,8 +730,9 @@ export default function HomePage() {
         {/* Hero Backdrop behind Header + URL Bar */}
         <VStack gap={5} className="agentview-hero-backdrop">
           <VStack gap={1}>
-            <HStack align="center" gap={2}>
-              <Heading level={1}>AgentView</Heading>
+            <HStack align="center" gap={3}>
+              <h1 className="sr-only">AgentView</h1>
+              <AgentViewWordmark />
               <Badge label="AI Agent Auditor" variant="info" />
             </HStack>
             <Text color="secondary">
