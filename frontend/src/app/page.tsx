@@ -6,16 +6,8 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { CodeBlock } from "@astryxdesign/core/CodeBlock";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
-import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack, StackItem, VStack } from "@astryxdesign/core/Stack";
-import {
-  Table,
-  pixel,
-  proportional,
-  type TableColumn,
-} from "@astryxdesign/core/Table";
-import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { FlickeringGrid } from "@/components/ui/flickering-grid";
@@ -38,9 +30,9 @@ const EXAMPLE_URLS = [
   "https://vercel.com",
 ];
 
-type AuditTab = "vision" | "artifacts";
 type SeverityFilter = "ALL" | IssueSeverity;
-type IndexedIssue = VisualIssue & { id: string };
+type ArtifactTab = "llms" | "markdown" | "jsonld";
+type IndexedIssue = VisualIssue & { id: string; pinNumber: number | null };
 
 type StreamProgressEvent = {
   stage?: string;
@@ -60,6 +52,12 @@ const SEVERITY_BADGE: Record<IssueSeverity, "error" | "warning" | "info"> = {
   P0: "error",
   P1: "warning",
   P2: "info",
+};
+
+const PIN_STYLES: Record<IssueSeverity, string> = {
+  P0: "bg-rose-500 text-white border-rose-200",
+  P1: "bg-amber-400 text-slate-950 border-amber-100",
+  P2: "bg-sky-400 text-slate-950 border-sky-100",
 };
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -83,8 +81,8 @@ const RECOMMENDED_FIXES: Record<string, string> = {
     "Allowlist verified AI crawlers or serve a clean /llms.txt and Markdown mirror.",
 };
 
-const GAUGE_RADIUS = 26;
-const GAUGE_CIRCUMFERENCE = 2 * Math.PI * GAUGE_RADIUS;
+const HERO_GAUGE_RADIUS = 36;
+const HERO_GAUGE_CIRCUMFERENCE = 2 * Math.PI * HERO_GAUGE_RADIUS;
 
 function formatIssueDescription(description: string): string {
   return description
@@ -97,10 +95,39 @@ function formatIssueDescription(description: string): string {
     });
 }
 
+function getCategoryLabel(category: string): string {
+  return CATEGORY_LABELS[category] ?? category.replace(/_/g, " ");
+}
+
+function getRecommendedFix(category: string): string {
+  return (
+    RECOMMENDED_FIXES[category] ??
+    "Inspect and adjust this element for reliable AI agent interaction."
+  );
+}
+
+function buildFixSpec(url: string | null, issue: IndexedIssue): string {
+  const cleanedImpact = formatIssueDescription(issue.description);
+  const bboxText =
+    issue.bbox.length >= 4
+      ? `x=${issue.bbox[0]}, y=${issue.bbox[1]}, width=${issue.bbox[2]}px, height=${issue.bbox[3]}px`
+      : "n/a";
+  return [
+    `URL: ${url ?? "unknown"}`,
+    `Severity: ${issue.severity}`,
+    `Category: ${getCategoryLabel(issue.category)} (${issue.category})`,
+    `Agent Impact: ${cleanedImpact}`,
+    `Bounding Box: ${bboxText}`,
+    `Recommended Fix: ${getRecommendedFix(issue.category)}`,
+  ].join("\n");
+}
+
 function scoreMeta(score: number | null): {
   variant: "neutral" | "success" | "warning" | "error";
   label: string;
   stroke: string;
+  barClass: string;
+  textClass: string;
   topAccentClass: string;
 } {
   if (score === null) {
@@ -108,6 +135,8 @@ function scoreMeta(score: number | null): {
       variant: "neutral",
       label: "Pending",
       stroke: "#475569",
+      barClass: "bg-slate-600",
+      textClass: "text-slate-400",
       topAccentClass: "from-transparent via-slate-500/40 to-transparent",
     };
   }
@@ -116,6 +145,8 @@ function scoreMeta(score: number | null): {
       variant: "success",
       label: "Agent-Ready",
       stroke: "#34d399",
+      barClass: "bg-emerald-400",
+      textClass: "text-emerald-400",
       topAccentClass: "from-transparent via-emerald-400/90 to-transparent",
     };
   }
@@ -124,6 +155,8 @@ function scoreMeta(score: number | null): {
       variant: "warning",
       label: "Needs Attention",
       stroke: "#fbbf24",
+      barClass: "bg-amber-400",
+      textClass: "text-amber-400",
       topAccentClass: "from-transparent via-amber-400/90 to-transparent",
     };
   }
@@ -131,7 +164,52 @@ function scoreMeta(score: number | null): {
     variant: "error",
     label: "Critical Blockers",
     stroke: "#fb7185",
+    barClass: "bg-rose-400",
+    textClass: "text-rose-400",
     topAccentClass: "from-transparent via-rose-400/90 to-transparent",
+  };
+}
+
+function buildExecutiveVerdict(
+  result: AuditResponse,
+  counts: { P0: number; P1: number; P2: number },
+  blockedIssue: IndexedIssue | undefined
+): { tone: "emerald" | "amber" | "rose"; message: string } {
+  if (blockedIssue) {
+    return {
+      tone: "rose",
+      message:
+        "AI browser agents are blocked by a WAF or bot challenge — automated visitors cannot render content or extract product facts.",
+    };
+  }
+
+  const totalIssues = result.issues.length;
+  const compReadable =
+    result.comprehension_score >= 70
+      ? "Product facts and pricing are mostly readable"
+      : "Structured product & pricing metadata is incomplete";
+
+  if (counts.P0 > 0) {
+    return {
+      tone: "rose",
+      message: `${counts.P0} critical P0 visual blocker${counts.P0 > 1 ? "s" : ""} obstructing primary controls — ${compReadable.toLowerCase()} (${result.comprehension_score}/100).`,
+    };
+  }
+
+  if (result.overall_score >= 80) {
+    const frictionSummary =
+      totalIssues === 0
+        ? "zero visual blockers detected"
+        : `${totalIssues} minor visual friction item${totalIssues > 1 ? "s" : ""} detected`;
+    return {
+      tone: "emerald",
+      message: `${compReadable} (${result.comprehension_score}/100) with ${frictionSummary} — ready for vision-based AI agents.`,
+    };
+  }
+
+  return {
+    tone: "amber",
+    message: `${compReadable} (${result.comprehension_score}/100), with ${totalIssues} visual navigation friction item${totalIssues === 1 ? "" : "s"} to tighten before agent traffic scales.`,
   };
 }
 
@@ -195,53 +273,53 @@ function DarkSegmentedControl<T extends string>({
   );
 }
 
-function ScoreGaugeRing({
+function HeroScoreGauge({
   score,
   stroke,
-  label,
 }: {
   score: number | null;
   stroke: string;
-  label: string;
 }) {
   const pct = score === null ? 0 : Math.max(0, Math.min(100, score));
-  const offset = GAUGE_CIRCUMFERENCE * (1 - pct / 100);
+  const offset = HERO_GAUGE_CIRCUMFERENCE * (1 - pct / 100);
 
   return (
     <svg
-      width={64}
-      height={64}
-      viewBox="0 0 64 64"
+      width={88}
+      height={88}
+      viewBox="0 0 88 88"
       role="img"
-      aria-label={`${label}: ${score === null ? "Pending" : `${score} out of 100`}`}
+      aria-label={`Overall Agent-Readiness Score: ${
+        score === null ? "Pending" : `${score} out of 100`
+      }`}
       className="shrink-0"
     >
       <circle
-        cx={32}
-        cy={32}
-        r={GAUGE_RADIUS}
+        cx={44}
+        cy={44}
+        r={HERO_GAUGE_RADIUS}
         fill="none"
         stroke="rgba(255, 255, 255, 0.08)"
-        strokeWidth={5}
+        strokeWidth={6}
       />
       <circle
-        cx={32}
-        cy={32}
-        r={GAUGE_RADIUS}
+        cx={44}
+        cy={44}
+        r={HERO_GAUGE_RADIUS}
         fill="none"
         stroke={stroke}
-        strokeWidth={5}
+        strokeWidth={6}
         strokeLinecap="round"
-        strokeDasharray={GAUGE_CIRCUMFERENCE}
+        strokeDasharray={HERO_GAUGE_CIRCUMFERENCE}
         strokeDashoffset={offset}
-        transform="rotate(-90 32 32)"
+        transform="rotate(-90 44 44)"
         className="transition-[stroke-dashoffset,stroke] duration-700 ease-out"
       />
       <text
-        x="32"
-        y="36"
+        x="44"
+        y="49"
         textAnchor="middle"
-        className="fill-slate-100 text-xs font-semibold tabular-nums"
+        className="fill-slate-100 text-base font-semibold tabular-nums"
       >
         {score === null ? "—" : `${score}%`}
       </text>
@@ -423,63 +501,16 @@ function StartupSplash({ phase }: { phase: "visible" | "fading" }) {
   );
 }
 
-const ISSUE_COLUMNS: TableColumn<IndexedIssue>[] = [
-  {
-    key: "severity",
-    header: "Severity",
-    width: pixel(96),
-    renderCell: (row) => (
-      <Badge label={row.severity} variant={SEVERITY_BADGE[row.severity]} />
-    ),
-  },
-  {
-    key: "category",
-    header: "Category",
-    width: pixel(170),
-    renderCell: (row) => (
-      <Text weight="medium">
-        {CATEGORY_LABELS[row.category] ?? row.category.replace(/_/g, " ")}
-      </Text>
-    ),
-  },
-  {
-    key: "description",
-    header: "Agent Impact",
-    width: proportional(1.2),
-    renderCell: (row) => (
-      <VStack gap={0.5}>
-        <Text>{formatIssueDescription(row.description)}</Text>
-        {row.bbox.length >= 4 && (
-          <Text type="supporting" color="secondary" size="sm" hasTabularNumbers>
-            Position: x={row.bbox[0]}, y={row.bbox[1]} ({row.bbox[2]}×
-            {row.bbox[3]}px)
-          </Text>
-        )}
-      </VStack>
-    ),
-  },
-  {
-    key: "recommended_fix",
-    header: "Recommended Fix",
-    width: proportional(1),
-    renderCell: (row) => (
-      <Text color="secondary">
-        {RECOMMENDED_FIXES[row.category] ??
-          "Inspect and adjust this element for reliable AI agent interaction."}
-      </Text>
-    ),
-  },
-];
-
 export default function HomePage() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const liveViewportRef = useRef<HTMLDivElement | null>(null);
+  const issueCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const [urlInput, setUrlInput] = useState("");
   const [isUrlFocused, setIsUrlFocused] = useState(false);
   const [viewport, setViewport] = useState<Viewport>("desktop");
-  const [activeTab, setActiveTab] = useState<AuditTab>("vision");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("ALL");
+  const [artifactTab, setArtifactTab] = useState<ArtifactTab>("llms");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
@@ -490,7 +521,12 @@ export default function HomePage() {
   const [isLiveViewExpanded, setIsLiveViewExpanded] = useState(true);
   const [areScreenshotsExpanded, setAreScreenshotsExpanded] = useState(true);
 
-  const [splashPhase, setSplashPhase] = useState<"visible" | "fading" | "hidden">("visible");
+  const [imgDims, setImgDims] = useState({ width: 0, height: 0 });
+  const [activeIssueId, setActiveIssueId] = useState<string | null>(null);
+
+  const [splashPhase, setSplashPhase] = useState<
+    "visible" | "fading" | "hidden"
+  >("visible");
 
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [auditResult, setAuditResult] = useState<AuditResponse | null>(null);
@@ -525,8 +561,14 @@ export default function HomePage() {
   }, [frameSeq]);
 
   const indexedIssues: IndexedIssue[] = (auditResult?.issues ?? []).map(
-    (issue, idx) => ({ ...issue, id: `${issue.severity}-${issue.category}-${idx}` })
+    (issue, idx) => ({
+      ...issue,
+      id: `${issue.severity}-${issue.category}-${idx}`,
+      pinNumber: idx < 8 && issue.bbox.length >= 4 ? idx + 1 : null,
+    })
   );
+  const pinnedIssues = indexedIssues.filter((i) => i.pinNumber !== null);
+
   const counts = {
     P0: indexedIssues.filter((i) => i.severity === "P0").length,
     P1: indexedIssues.filter((i) => i.severity === "P1").length,
@@ -550,6 +592,19 @@ export default function HomePage() {
     } catch {
       setCopiedKey(null);
     }
+  };
+
+  const handleSelectPin = (issue: IndexedIssue) => {
+    setActiveIssueId(issue.id);
+    if (severityFilter !== "ALL" && severityFilter !== issue.severity) {
+      setSeverityFilter("ALL");
+    }
+    window.requestAnimationFrame(() => {
+      issueCardRefs.current[issue.id]?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    });
   };
 
   const handleRunAudit = () => {
@@ -604,6 +659,9 @@ export default function HomePage() {
         setAuditResult(data);
         setAuditedUrl(normalizedUrl);
         setSeverityFilter("ALL");
+        setArtifactTab("llms");
+        setImgDims({ width: 0, height: 0 });
+        setActiveIssueId(null);
         setProgressPercent(100);
         setProgressMessage("Audit complete.");
       } catch {
@@ -645,12 +703,46 @@ export default function HomePage() {
     { value: "P2", label: `P2 (${counts.P2})`, dotClass: "bg-sky-400" },
   ];
 
-  const kpis = [
-    {
-      title: "Overall Agent-Readiness Score",
-      subtitle: "50% Visual Navigation + 50% Product Comprehension",
-      score: auditResult?.overall_score ?? null,
-    },
+  const artifactTabOptions: SegmentedOption<ArtifactTab>[] = [
+    { value: "llms", label: "llms.txt" },
+    { value: "markdown", label: "Markdown Mirror" },
+    { value: "jsonld", label: "JSON-LD Schema" },
+  ];
+
+  const activeArtifact = auditResult
+    ? {
+        llms: {
+          key: "llms",
+          filename: "llms.txt",
+          description:
+            "Place at your site root (/llms.txt) to give LLMs and AI agents a structured index of your product and docs.",
+          language: "markdown",
+          mimeType: "text/plain;charset=utf-8",
+          content: auditResult.artifacts.llms_txt,
+        },
+        markdown: {
+          key: "markdown",
+          filename: "page-mirror.md",
+          description:
+            "Distraction-free Markdown representation of extracted product value prop, features, and pricing.",
+          language: "markdown",
+          mimeType: "text/markdown;charset=utf-8",
+          content: auditResult.artifacts.markdown_mirror,
+        },
+        jsonld: {
+          key: "jsonld",
+          filename: "product-schema.json",
+          description:
+            "Embed inside <script type='application/ld+json'> so agentic crawlers extract structured offers without hallucination.",
+          language: "json",
+          mimeType: "application/ld+json;charset=utf-8",
+          content: auditResult.artifacts.json_ld_product,
+        },
+      }[artifactTab]
+    : null;
+
+  const overallMeta = scoreMeta(auditResult?.overall_score ?? null);
+  const subScores = [
     {
       title: "Visual Navigation Score",
       subtitle: "Contrast, click target sizing, modal occlusion, and OCR labeling",
@@ -663,59 +755,46 @@ export default function HomePage() {
     },
   ];
 
-  const artifactItems = auditResult
-    ? [
-        {
-          key: "llms",
-          title: "Spec-Compliant /llms.txt",
-          filename: "llms.txt",
-          description:
-            "Place at your site root (/llms.txt) to give LLMs and AI agents a structured index of your product and docs.",
-          language: "markdown",
-          mimeType: "text/plain;charset=utf-8",
-          content: auditResult.artifacts.llms_txt,
-        },
-        {
-          key: "markdown",
-          title: "Clean Markdown Mirror",
-          filename: "page-mirror.md",
-          description:
-            "Distraction-free Markdown representation of extracted product value prop, features, and pricing.",
-          language: "markdown",
-          mimeType: "text/markdown;charset=utf-8",
-          content: auditResult.artifacts.markdown_mirror,
-        },
-        {
-          key: "jsonld",
-          title: "JSON-LD Product / SoftwareApplication Schema",
-          filename: "product-schema.json",
-          description:
-            "Embed inside <script type='application/ld+json'> so agentic crawlers extract structured offers without hallucination.",
-          language: "json",
-          mimeType: "application/ld+json;charset=utf-8",
-          content: auditResult.artifacts.json_ld_product,
-        },
-      ]
-    : [];
+  const verdict =
+    auditResult && !isLoading
+      ? buildExecutiveVerdict(auditResult, counts, blockedIssue)
+      : null;
+
+  const verdictClasses = {
+    emerald: "border-emerald-400/25 bg-emerald-500/10 text-emerald-100",
+    amber: "border-amber-400/25 bg-amber-500/10 text-amber-100",
+    rose: "border-rose-400/30 bg-rose-500/10 text-rose-100",
+  };
+  const verdictDotClasses = {
+    emerald: "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)]",
+    amber: "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)]",
+    rose: "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.85)]",
+  };
 
   return (
     <>
       {splashPhase !== "hidden" && <StartupSplash phase={splashPhase} />}
 
-      {/* Dynamic Ambient Background (z-[1] sits above dark body canvas, behind z-[2] UI) */}
+      {/* Dynamic Ambient Background (Quiet Results Mode dims grid when results are displayed) */}
       <div
         aria-hidden="true"
         className="pointer-events-none fixed inset-0 z-[1] h-screen w-screen overflow-hidden"
       >
         {!isLoading ? (
-          <FlickeringGrid
-            className="h-full w-full"
-            squareSize={4}
-            gridGap={6}
-            color="#94a3b8"
-            maxOpacity={0.14}
-            flickerChance={0.25}
-          />
+          <div
+            className={`h-full w-full transition-opacity duration-500 ${
+              auditResult ? "opacity-30" : "opacity-100"
+            }`}
+          >
+            <FlickeringGrid
+              className="h-full w-full"
+              squareSize={4}
+              gridGap={6}
+              color="#94a3b8"
+              maxOpacity={0.14}
+              flickerChance={0.25}
+            />
+          </div>
         ) : (
           <Ripple
             mainCircleSize={220}
@@ -727,22 +806,22 @@ export default function HomePage() {
 
       <main className="relative z-[2] min-h-screen bg-transparent px-6 py-8">
         <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
-        {/* Hero Backdrop behind Header + URL Bar */}
-        <VStack gap={5} className="agentview-hero-backdrop">
-          <VStack gap={2}>
-            <h1 className="sr-only">AgentView</h1>
-            <AgentViewWordmark />
-            <Text color="secondary">
-              Diagnose vision-agent navigation blockers and generate spec-compliant
-              /llms.txt, Markdown mirrors, and schema.org Product JSON-LD.
-            </Text>
-          </VStack>
+          {/* Hero Backdrop behind Header + URL Bar */}
+          <VStack gap={5} className="agentview-hero-backdrop">
+            <VStack gap={2}>
+              <h1 className="sr-only">AgentView</h1>
+              <AgentViewWordmark />
+              <Text color="secondary">
+                Diagnose vision-agent navigation blockers and generate spec-compliant
+                /llms.txt, Markdown mirrors, and schema.org Product JSON-LD.
+              </Text>
+            </VStack>
 
-          <VStack
-            gap={3}
-            className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-5 backdrop-blur-md"
-          >
-            <HStack align="end" wrap="wrap" gap={3}>
+            <VStack
+              gap={3}
+              className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-5 backdrop-blur-md"
+            >
+              <HStack align="end" wrap="wrap" gap={3}>
                 <StackItem size="fill">
                   <div
                     className="relative w-full"
@@ -881,117 +960,144 @@ export default function HomePage() {
                   onDismiss={() => setErrorMessage(null)}
                 />
               )}
+            </VStack>
           </VStack>
-        </VStack>
 
-        {/* 3 Dark-Graphite KPI Score Cards with Circular Gauge Rings */}
-        <Grid columns={{ minWidth: 260, max: 3 }} gap={4}>
-          {kpis.map(({ title, subtitle, score }) => {
-            const { variant, label, stroke, topAccentClass } = scoreMeta(score);
-            return (
-              <VStack
-                key={title}
-                gap={3}
-                className="relative overflow-hidden rounded-xl border border-white/10 bg-[#0d1219]/85 p-5 backdrop-blur-sm transition-all hover:-translate-y-0.5 hover:border-slate-500/50"
-              >
+          {/* 1. Plain-English Executive Verdict Banner */}
+          {verdict && (
+            <div
+              role="status"
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 backdrop-blur-md ${verdictClasses[verdict.tone]}`}
+            >
+              <div className="flex items-center gap-3">
                 <span
                   aria-hidden="true"
-                  className={`pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r ${topAccentClass}`}
+                  className={`h-2 w-2 shrink-0 rounded-full ${verdictDotClasses[verdict.tone]}`}
                 />
-
-                <HStack justify="between" align="center" gap={2}>
-                  <Text type="label" color="secondary">
-                    {title}
-                  </Text>
-                  <Badge label={label} variant={variant} />
-                </HStack>
-
-                <HStack align="center" justify="between" gap={4}>
-                  <HStack align="end" gap={1}>
-                    <Heading level={2} type="display-2">
-                      {score === null ? "—" : score}
-                    </Heading>
-                    <Text type="supporting" color="secondary">
-                      / 100
-                    </Text>
-                  </HStack>
-
-                  <ScoreGaugeRing score={score} stroke={stroke} label={title} />
-                </HStack>
-
-                <Text type="supporting" color="secondary">
-                  {subtitle}
-                </Text>
-              </VStack>
-            );
-          })}
-        </Grid>
-
-        {!auditResult ? (
-          <VStack className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-8 backdrop-blur-md">
-            <EmptyState
-              title="Ready to audit a page"
-              description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to watch the live scan and generate AI-ready artifacts."
-              actions={
-                <button
-                  type="button"
-                  className="uiverse-audit-btn"
-                  disabled={isLoading}
-                  aria-disabled={isLoading}
-                  onClick={handleRunAudit}
-                >
-                  {isLoading ? "Auditing..." : "Run Agent Audit"}
-                </button>
-              }
-            />
-          </VStack>
-        ) : (
-          <VStack gap={4}>
-            {blockedIssue && (
-              <Banner
-                status="error"
-                title="Automated / AI Agent Access Blocked (P0)"
-                description={blockedIssue.description}
-              />
-            )}
-
-            <HStack justify="between" align="center" wrap="wrap" gap={2}>
-              <TabList
-                value={activeTab}
-                onChange={(val) => setActiveTab(val as AuditTab)}
-                hasDivider
-              >
-                <Tab
-                  value="vision"
-                  label="Agent Vision"
-                  endContent={
-                    <Badge
-                      label={indexedIssues.length}
-                      variant={
-                        counts.P0 > 0
-                          ? "error"
-                          : indexedIssues.length > 0
-                            ? "warning"
-                            : "success"
-                      }
-                    />
-                  }
-                />
-                <Tab value="artifacts" label="Agent-Ready Artifacts" />
-              </TabList>
-
+                <span className="text-sm font-medium leading-snug">
+                  {verdict.message}
+                </span>
+              </div>
               {auditedUrl && (
-                <Text type="supporting" color="secondary">
-                  Audited: {auditedUrl} ({viewport})
-                </Text>
+                <span className="font-mono text-xs text-slate-300/80">
+                  {auditedUrl} · {viewport}
+                </span>
               )}
-            </HStack>
+            </div>
+          )}
 
-            {activeTab === "vision" && (
-              <VStack gap={5}>
+          {/* 2. Asymmetric Score Hierarchy (Hero Overall Gauge + Stacked Sub-Score Bars) */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            {/* Left Card: Hero Overall Agent-Readiness Score */}
+            <VStack
+              gap={4}
+              className="relative overflow-hidden rounded-xl border border-white/10 bg-[#0d1219]/90 p-6 backdrop-blur-md transition-all hover:border-slate-500/50 lg:col-span-5"
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r ${overallMeta.topAccentClass}`}
+              />
+              <HStack justify="between" align="center" gap={2}>
+                <Text type="label" color="secondary">
+                  Overall Agent-Readiness Score
+                </Text>
+                <Badge label={overallMeta.label} variant={overallMeta.variant} />
+              </HStack>
+
+              <HStack align="center" justify="between" gap={4}>
+                <HStack align="end" gap={1}>
+                  <Heading level={2} type="display-1">
+                    {auditResult ? auditResult.overall_score : "—"}
+                  </Heading>
+                  <Text type="supporting" color="secondary">
+                    / 100
+                  </Text>
+                </HStack>
+                <HeroScoreGauge
+                  score={auditResult?.overall_score ?? null}
+                  stroke={overallMeta.stroke}
+                />
+              </HStack>
+
+              <Text type="supporting" color="secondary">
+                50% Visual Navigation + 50% Product Comprehension
+              </Text>
+            </VStack>
+
+            {/* Right Card: Stacked Visual Navigation & Product Comprehension Bars */}
+            <VStack
+              gap={5}
+              justify="center"
+              className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-6 backdrop-blur-md transition-all hover:border-slate-500/50 lg:col-span-7"
+            >
+              {subScores.map(({ title, subtitle, score }) => {
+                const meta = scoreMeta(score);
+                const pct = score === null ? 0 : Math.max(0, Math.min(100, score));
+                return (
+                  <VStack key={title} gap={2}>
+                    <HStack justify="between" align="center" gap={2}>
+                      <VStack gap={0.5}>
+                        <Text weight="medium">{title}</Text>
+                        <Text type="supporting" color="secondary" size="sm">
+                          {subtitle}
+                        </Text>
+                      </VStack>
+                      <HStack align="center" gap={2}>
+                        <span
+                          className={`font-mono text-lg font-semibold tabular-nums ${meta.textClass}`}
+                        >
+                          {score === null ? "—" : score}
+                        </span>
+                        <span className="font-mono text-xs text-slate-500">
+                          / 100
+                        </span>
+                      </HStack>
+                    </HStack>
+
+                    <div
+                      role="progressbar"
+                      aria-label={title}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      className="h-2.5 w-full overflow-hidden rounded-full bg-white/10"
+                    >
+                      <div
+                        className={`h-full rounded-full transition-[width] duration-700 ease-out ${meta.barClass}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </VStack>
+                );
+              })}
+            </VStack>
+          </div>
+
+          {!auditResult ? (
+            <VStack className="rounded-xl border border-white/10 bg-[#0d1219]/90 p-8 backdrop-blur-md">
+              <EmptyState
+                title="Ready to audit a page"
+                description="Enter any public URL above, select Desktop (1440×900) or Mobile (390×844), and click Run Agent Audit to watch the live scan and generate AI-ready artifacts."
+                actions={
+                  <button
+                    type="button"
+                    className="uiverse-audit-btn"
+                    disabled={isLoading}
+                    aria-disabled={isLoading}
+                    onClick={handleRunAudit}
+                  >
+                    {isLoading ? "Auditing..." : "Run Agent Audit"}
+                  </button>
+                }
+              />
+            </VStack>
+          ) : (
+            <VStack gap={6}>
+              {/* 3. Side-by-Side Original & CV-Annotated Agent View + Spatial Pins */}
+              <VStack gap={3}>
                 <HStack justify="between" align="center" wrap="wrap" gap={2}>
                   <Text type="label" color="secondary">
-                    Full-Page Visual Comparison (capped at 3600px, scrollable)
+                    Visual Comparison (capped at 3600px, scrollable) — click any numbered pin to jump to its fix
                   </Text>
                   <Button
                     label={
@@ -1006,7 +1112,8 @@ export default function HomePage() {
                 </HStack>
 
                 {areScreenshotsExpanded && (
-                  <Grid columns={{ minWidth: 340, max: 2 }} gap={4}>
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    {/* Left Card: Original Screenshot */}
                     <VStack
                       gap={3}
                       className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
@@ -1019,13 +1126,13 @@ export default function HomePage() {
                         />
                       </HStack>
                       {auditResult.original_image_base64 ? (
-                        <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
+                        <div className="max-h-[480px] overflow-y-auto rounded-lg border border-white/10 bg-[#070a0f]">
                           <img
                             src={`data:image/png;base64,${auditResult.original_image_base64}`}
                             alt="Original captured page screenshot"
-                            className="w-full object-contain"
+                            className="block w-full"
                           />
-                        </VStack>
+                        </div>
                       ) : (
                         <EmptyState
                           title="Original screenshot unavailable"
@@ -1034,6 +1141,7 @@ export default function HomePage() {
                       )}
                     </VStack>
 
+                    {/* Right Card: CV-Annotated Agent View + Numbered Spatial Pins (1-8) */}
                     <VStack
                       gap={3}
                       className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
@@ -1046,110 +1154,245 @@ export default function HomePage() {
                           <Badge label={`P2: ${counts.P2}`} variant="info" />
                         </HStack>
                       </HStack>
-                      <VStack className="max-h-[480px] overflow-y-auto rounded border border-white/10">
-                        <img
-                          src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
-                          alt="Computer-vision annotated screenshot showing agent issues"
-                          className="w-full object-contain"
-                        />
-                      </VStack>
-                    </VStack>
-                  </Grid>
-                )}
+                      <div className="max-h-[480px] overflow-y-auto rounded-lg border border-white/10 bg-[#070a0f]">
+                        <div className="relative w-full">
+                          <img
+                            src={`data:image/png;base64,${auditResult.annotated_image_base64}`}
+                            alt="Computer-vision annotated screenshot showing agent issues"
+                            onLoad={(e) => {
+                              const img = e.currentTarget;
+                              setImgDims({
+                                width: img.naturalWidth,
+                                height: img.naturalHeight,
+                              });
+                            }}
+                            className="block w-full"
+                          />
 
+                          {imgDims.width > 0 &&
+                            imgDims.height > 0 &&
+                            pinnedIssues.map((issue) => {
+                              const [x, y, w, h] = issue.bbox;
+                              const leftPct = Math.max(
+                                2,
+                                Math.min(98, ((x + w / 2) / imgDims.width) * 100)
+                              );
+                              const topPct = Math.max(
+                                2,
+                                Math.min(98, ((y + h / 2) / imgDims.height) * 100)
+                              );
+                              const isActive = activeIssueId === issue.id;
+                              return (
+                                <button
+                                  key={issue.id}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleSelectPin(issue);
+                                  }}
+                                  onMouseEnter={() => setActiveIssueId(issue.id)}
+                                  title={`#${issue.pinNumber} [${issue.severity}] ${getCategoryLabel(issue.category)}`}
+                                  aria-label={`Inspect issue #${issue.pinNumber}: ${getCategoryLabel(issue.category)}`}
+                                  style={{
+                                    left: `${leftPct}%`,
+                                    top: `${topPct}%`,
+                                  }}
+                                  className={`absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border text-[11px] font-bold shadow-lg transition-transform ${
+                                    PIN_STYLES[issue.severity]
+                                  } ${
+                                    isActive
+                                      ? "z-30 scale-125 ring-4 ring-white/40"
+                                      : "z-20 hover:scale-110"
+                                  }`}
+                                >
+                                  {issue.pinNumber}
+                                </button>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    </VStack>
+                  </div>
+                )}
+              </VStack>
+
+              {/* 4. Scannable Issue Cards with 1-Click "Copy Fix" */}
+              <VStack
+                gap={4}
+                className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-6 backdrop-blur-md"
+              >
+                <HStack justify="between" align="center" wrap="wrap" gap={3}>
+                  <VStack gap={0.5}>
+                    <Heading level={2}>Detected Visual Issues</Heading>
+                    <Text type="supporting" color="secondary" size="sm">
+                      Hover or click any issue to highlight its Spatial Pin above, or copy a
+                      structured fix spec directly into a ticket.
+                    </Text>
+                  </VStack>
+
+                  <DarkSegmentedControl
+                    ariaLabel="Filter issues by severity"
+                    value={severityFilter}
+                    options={severityOptions}
+                    onChange={setSeverityFilter}
+                  />
+                </HStack>
+
+                {filteredIssues.length === 0 ? (
+                  <EmptyState
+                    title={
+                      indexedIssues.length === 0
+                        ? "No visual agent blockers detected"
+                        : `No ${severityFilter} issues found`
+                    }
+                    description={
+                      indexedIssues.length === 0
+                        ? "All audited controls passed contrast, tap-target, occlusion, and OCR label checks."
+                        : "Switch the severity filter above to inspect other detected issues."
+                    }
+                    isCompact
+                  />
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {filteredIssues.map((issue) => {
+                      const isActive = activeIssueId === issue.id;
+                      const copyId = `fix-${issue.id}`;
+                      return (
+                        <div
+                          key={issue.id}
+                          ref={(el) => {
+                            issueCardRefs.current[issue.id] = el;
+                          }}
+                          onMouseEnter={() => setActiveIssueId(issue.id)}
+                          onClick={() => setActiveIssueId(issue.id)}
+                          className={`rounded-xl border p-4 transition-all ${
+                            isActive
+                              ? "border-sky-400/50 bg-slate-900/90 shadow-[0_0_0_1px_rgba(56,189,248,0.2)]"
+                              : "border-white/10 bg-[#0b1017]/90 hover:border-white/20"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                {issue.pinNumber !== null && (
+                                  <span
+                                    className={`inline-flex h-5 w-5 items-center justify-center rounded-full border text-[11px] font-bold ${PIN_STYLES[issue.severity]}`}
+                                  >
+                                    {issue.pinNumber}
+                                  </span>
+                                )}
+                                <Badge
+                                  label={issue.severity}
+                                  variant={SEVERITY_BADGE[issue.severity]}
+                                />
+                                <Text weight="semibold">
+                                  {getCategoryLabel(issue.category)}
+                                </Text>
+                                {issue.bbox.length >= 4 && (
+                                  <span className="font-mono text-xs tabular-nums text-slate-500">
+                                    x={issue.bbox[0]}, y={issue.bbox[1]} (
+                                    {issue.bbox[2]}×{issue.bbox[3]}px)
+                                  </span>
+                                )}
+                              </div>
+
+                              <Text size="sm">
+                                {formatIssueDescription(issue.description)}
+                              </Text>
+
+                              <p className="text-xs leading-relaxed text-sky-300/90">
+                                <span className="font-semibold text-slate-300">
+                                  Fix:{" "}
+                                </span>
+                                {getRecommendedFix(issue.category)}
+                              </p>
+                            </div>
+
+                            <Button
+                              label={copiedKey === copyId ? "Copied!" : "Copy Fix"}
+                              variant="secondary"
+                              size="sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCopy(
+                                  copyId,
+                                  buildFixSpec(auditedUrl, issue)
+                                );
+                              }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </VStack>
+
+              {/* 5. Unified Tabbed "Deploy Bundle" Card */}
+              {activeArtifact && (
                 <VStack
                   gap={4}
                   className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-6 backdrop-blur-md"
                 >
                   <HStack justify="between" align="center" wrap="wrap" gap={3}>
                     <VStack gap={0.5}>
-                      <Heading level={2}>Detected Visual Issues</Heading>
-                      <Text type="supporting" color="secondary">
-                        Prioritized navigation blockers detected across DOM geometry,
-                        WCAG contrast, OCR legibility, and WAF/bot access checks.
+                      <Heading level={2}>Deploy Bundle</Heading>
+                      <Text type="supporting" color="secondary" size="sm">
+                        {activeArtifact.description}
                       </Text>
                     </VStack>
 
-                    <DarkSegmentedControl
-                      ariaLabel="Filter issues by severity"
-                      value={severityFilter}
-                      options={severityOptions}
-                      onChange={setSeverityFilter}
-                    />
+                    <HStack gap={2}>
+                      <Button
+                        label={
+                          copiedKey === `artifact-${activeArtifact.key}`
+                            ? "Copied!"
+                            : "Copy"
+                        }
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          handleCopy(
+                            `artifact-${activeArtifact.key}`,
+                            activeArtifact.content
+                          )
+                        }
+                      />
+                      <Button
+                        label={`Download ${activeArtifact.filename}`}
+                        variant="primary"
+                        size="sm"
+                        onClick={() =>
+                          downloadFile(
+                            activeArtifact.filename,
+                            activeArtifact.content,
+                            activeArtifact.mimeType
+                          )
+                        }
+                      />
+                    </HStack>
                   </HStack>
 
-                  <Table
-                    data={filteredIssues}
-                    columns={ISSUE_COLUMNS}
-                    idKey="id"
-                    hasHover
-                    emptyState={
-                      <EmptyState
-                        title={
-                          indexedIssues.length === 0
-                            ? "No visual agent blockers detected"
-                            : `No ${severityFilter} issues found`
-                        }
-                        description={
-                          indexedIssues.length === 0
-                            ? "All audited controls passed contrast, tap-target, occlusion, and OCR label checks."
-                            : "Switch the severity filter above to inspect other detected issues."
-                        }
-                        isCompact
-                      />
-                    }
+                  <DarkSegmentedControl
+                    ariaLabel="Select deploy artifact"
+                    value={artifactTab}
+                    options={artifactTabOptions}
+                    onChange={setArtifactTab}
+                  />
+
+                  <CodeBlock
+                    title={activeArtifact.filename}
+                    code={activeArtifact.content}
+                    language={activeArtifact.language}
+                    width="100%"
+                    hasLineNumbers
+                    hasCopyButton={false}
+                    maxHeight={400}
                   />
                 </VStack>
-              </VStack>
-            )}
-
-            {activeTab === "artifacts" && (
-              <VStack gap={4}>
-                {artifactItems.map((item) => (
-                  <VStack
-                    key={item.key}
-                    gap={3}
-                    className="rounded-xl border border-white/10 bg-[#0d1219]/95 p-5 backdrop-blur-md"
-                  >
-                    <HStack justify="between" align="center" wrap="wrap" gap={3}>
-                      <VStack gap={1}>
-                        <Heading level={3}>{item.title}</Heading>
-                        <Text type="supporting" color="secondary">
-                          {item.description}
-                        </Text>
-                      </VStack>
-                      <HStack gap={2}>
-                        <Button
-                          label={copiedKey === item.key ? "Copied!" : "Copy"}
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleCopy(item.key, item.content)}
-                        />
-                        <Button
-                          label={`Download ${item.filename}`}
-                          variant="primary"
-                          size="sm"
-                          onClick={() =>
-                            downloadFile(item.filename, item.content, item.mimeType)
-                          }
-                        />
-                      </HStack>
-                    </HStack>
-                    <CodeBlock
-                      title={item.filename}
-                      code={item.content}
-                      language={item.language}
-                      width="100%"
-                      hasLineNumbers
-                      hasCopyButton={false}
-                      maxHeight={380}
-                    />
-                  </VStack>
-                ))}
-              </VStack>
-            )}
-          </VStack>
-        )}
+              )}
+            </VStack>
+          )}
         </VStack>
       </main>
     </>
