@@ -142,6 +142,7 @@ def test_post_api_audit_end_to_end(
     audit_fixture_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AGENTVIEW_ALLOW_LOCALHOST", "1")
     # Stub EasyOCR inference for deterministic offline test speed while running real Playwright + OpenCV
     monkeypatch.setattr(
         vision_audit,
@@ -191,6 +192,7 @@ def test_post_api_audit_flags_waf_blocked_page_with_zero_scores(
     audit_fixture_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AGENTVIEW_ALLOW_LOCALHOST", "1")
     monkeypatch.setattr(vision_audit, "detect_ocr_regions", lambda _img: [])
 
     client = TestClient(app)
@@ -214,6 +216,7 @@ def test_get_api_audit_stream_emits_progress_frames_and_cropped_full_page(
     audit_fixture_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AGENTVIEW_ALLOW_LOCALHOST", "1")
     monkeypatch.setattr(
         vision_audit,
         "detect_ocr_regions",

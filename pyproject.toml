@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentview"
+version = "0.1.0"
+description = "Headless CLI, MCP server, and API for auditing web pages for AI agent legibility and structured LLM standards."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.10.0",
+    "playwright>=1.49.0",
+    "beautifulsoup4>=4.12.3",
+    "Pillow>=10.0.0",
+    "mcp>=1.2.0",
+    "opencv-python-headless>=4.10.0.84",
+]
+
+[project.optional-dependencies]
+ocr = [
+    "easyocr>=1.7.2",
+    "torch>=2.0.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.2",
+]
+
+[project.scripts]
+agentview = "scripts.run_audit:main"
+agentview-mcp = "scripts.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["scripts*", "backend*"]
+exclude = ["frontend*", "node_modules*", "assets*", "references*"]

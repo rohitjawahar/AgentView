@@ -24,6 +24,16 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from app.services.security import (
+    DEFAULT_CRAWL_TIMEOUT_SECONDS,
+    MAX_HTML_BYTES,
+    VISIBLE_DOM_EXTRACT_JS,
+    allow_localhost_from_env,
+    install_ssrf_route_guard,
+    sanitize_untrusted_text,
+    validate_target_url,
+)
+
 ViewportName = Literal["desktop", "mobile"]
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -34,6 +44,7 @@ VIEWPORT_CONFIGS: dict[ViewportName, dict[str, int | bool]] = {
 
 DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000
 DEFAULT_NETWORKIDLE_TIMEOUT_MS = 3_000
+DEFAULT_CRAWL_TIMEOUT_MS = int(DEFAULT_CRAWL_TIMEOUT_SECONDS * 1000)
 MAX_FULL_PAGE_HEIGHT = 3600
 SCROLL_STEP_DELAY_MS = 250
 
@@ -130,6 +141,13 @@ def _crop_png_height(png_bytes: bytes, max_height: int = MAX_FULL_PAGE_HEIGHT) -
     return encoded.tobytes() if ok else png_bytes
 
 
+def _cap_html_size(html: str, max_bytes: int = MAX_HTML_BYTES) -> str:
+    encoded = html.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return html
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _emit_progress(on_progress: ProgressCallback | None, payload: dict[str, Any]) -> None:
     if on_progress is not None:
         on_progress(payload)
@@ -146,10 +164,14 @@ _EXTRACT_DOM_SCRIPT = """
   const CTA_CLASS = /(cta|primary|buy|checkout|add-to-cart|hero-btn|action)/i;
   const OVERLAY_HINT = /(cookie|consent|gdpr|modal|popup|pop-up|overlay|banner|dialog|drawer|interstitial|newsletter-modal)/i;
 
-  const isVisible = (style) => {
-    if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
-    const opacity = parseFloat(style.opacity || '1');
-    return !Number.isNaN(opacity) && opacity > 0.05;
+  const isVisible = (el, style) => {
+    for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+      const st = cur === el && style ? style : window.getComputedStyle(cur);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      const opacity = parseFloat(st.opacity || '1');
+      if (Number.isNaN(opacity) || opacity <= 0.05) return false;
+    }
+    return true;
   };
 
   const getZIndex = (el) => {
@@ -193,14 +215,15 @@ _EXTRACT_DOM_SCRIPT = """
 
   for (const el of interactiveNodes) {
     const style = window.getComputedStyle(el);
-    if (!isVisible(style)) continue;
+    if (!isVisible(el, style)) continue;
+    const fontSize = parseFloat(style.fontSize || '12');
     const bbox = clampRect(el.getBoundingClientRect(), style.position === 'fixed');
     if (!bbox) continue;
 
     const tag = el.tagName.toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase() || null;
     const inputType = (el.getAttribute('type') || '').toLowerCase();
-    const text = extractText(el);
+    const text = !Number.isNaN(fontSize) && fontSize <= 0 ? '' : extractText(el);
     const ariaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim() || null;
     const idAndClass = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
 
@@ -231,7 +254,7 @@ _EXTRACT_DOM_SCRIPT = """
   for (const el of document.querySelectorAll('*')) {
     if (el === document.documentElement || el === document.body) continue;
     const style = window.getComputedStyle(el);
-    if (!isVisible(style)) continue;
+    if (!isVisible(el, style)) continue;
 
     const pos = style.position;
     const role = (el.getAttribute('role') || '').toLowerCase() || null;
@@ -274,14 +297,23 @@ _EXTRACT_DOM_SCRIPT = """
 """
 
 
-def _fetch_text_sync(url: str, timeout: float = 10.0) -> tuple[int | None, bool, str | None]:
-    """Fetch a text file using stdlib urllib; returns (status, is_200, text)."""
+def _fetch_text_sync(
+    url: str,
+    allow_localhost: bool,
+    timeout: float = 10.0,
+) -> tuple[int | None, bool, str | None]:
+    """Fetch an SSRF-validated text file using stdlib urllib; returns (status, is_200, text)."""
+    try:
+        validate_target_url(url, allow_localhost=allow_localhost)
+    except ValueError:
+        return None, False, None
+
     req = Request(url, headers={"User-Agent": _USER_AGENTS["desktop"]})
     try:
         with urlopen(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if status == 200:
-                return status, True, resp.read().decode("utf-8", errors="replace")
+                return status, True, resp.read(1_048_576).decode("utf-8", errors="replace")
             return status, False, None
     except HTTPError as err:
         return err.code, False, None
@@ -291,6 +323,7 @@ def _fetch_text_sync(url: str, timeout: float = 10.0) -> tuple[int | None, bool,
 
 async def _fetch_site_files(
     target_url: str,
+    allow_localhost: bool,
 ) -> tuple[tuple[int | None, bool, str | None], tuple[int | None, bool, str | None]]:
     parsed = urlparse(target_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -299,8 +332,8 @@ async def _fetch_site_files(
 
     origin = f"{parsed.scheme}://{parsed.netloc}"
     return await asyncio.gather(
-        asyncio.to_thread(_fetch_text_sync, f"{origin}/robots.txt"),
-        asyncio.to_thread(_fetch_text_sync, f"{origin}/llms.txt"),
+        asyncio.to_thread(_fetch_text_sync, f"{origin}/robots.txt", allow_localhost),
+        asyncio.to_thread(_fetch_text_sync, f"{origin}/llms.txt", allow_localhost),
     )
 
 
@@ -320,6 +353,7 @@ def _crawl_sync(
     viewport: ViewportName,
     networkidle_timeout_ms: int,
     on_progress: ProgressCallback | None,
+    allow_localhost: bool,
 ) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
     """Run Playwright synchronously (used on Windows for uvicorn --reload compatibility)."""
     vp = VIEWPORT_CONFIGS[viewport]
@@ -340,6 +374,8 @@ def _crawl_sync(
                 user_agent=_USER_AGENTS[viewport],
             )
             page = context.new_page()
+            page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
+            install_ssrf_route_guard(page, allow_localhost=allow_localhost)
 
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
@@ -384,9 +420,11 @@ def _crawl_sync(
                     page.evaluate("() => window.scrollTo(0, 0)")
 
             final_url = page.url or url
+            validate_target_url(final_url, allow_localhost=allow_localhost)
             raw_png = page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
-            raw_html = page.content()
+            raw_html = _cap_html_size(page.content())
+            page.evaluate(VISIBLE_DOM_EXTRACT_JS)
             raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
             context.close()
         finally:
@@ -400,6 +438,7 @@ async def _crawl_async(
     viewport: ViewportName,
     networkidle_timeout_ms: int,
     on_progress: ProgressCallback | None,
+    allow_localhost: bool,
 ) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
     """Run Playwright asynchronously on non-Windows platforms."""
     vp = VIEWPORT_CONFIGS[viewport]
@@ -420,6 +459,8 @@ async def _crawl_async(
                 user_agent=_USER_AGENTS[viewport],
             )
             page = await context.new_page()
+            page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
+            await install_ssrf_route_guard(page, allow_localhost=allow_localhost)
 
             try:
                 response = await page.goto(
@@ -470,9 +511,11 @@ async def _crawl_async(
                     await page.evaluate("() => window.scrollTo(0, 0)")
 
             final_url = page.url or url
+            validate_target_url(final_url, allow_localhost=allow_localhost)
             raw_png = await page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
-            raw_html = await page.content()
+            raw_html = _cap_html_size(await page.content())
+            await page.evaluate(VISIBLE_DOM_EXTRACT_JS)
             raw_elements = await page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
             await context.close()
         finally:
@@ -486,33 +529,62 @@ async def crawl_page(
     viewport: ViewportName = "desktop",
     networkidle_timeout_ms: int = DEFAULT_NETWORKIDLE_TIMEOUT_MS,
     on_progress: ProgressCallback | None = None,
+    allow_localhost: bool | None = None,
 ) -> CrawlResult:
     """Load target URL with Playwright Chromium and collect visual + DOM artifacts."""
+    effective_allow_localhost = (
+        allow_localhost_from_env() if allow_localhost is None else allow_localhost
+    )
+    validated_url = validate_target_url(url, allow_localhost=effective_allow_localhost)
+
     if sys.platform == "win32":
-        final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
-            await asyncio.to_thread(
-                _crawl_sync, url, viewport, networkidle_timeout_ms, on_progress
-            )
+        crawl_coro = asyncio.to_thread(
+            _crawl_sync,
+            validated_url,
+            viewport,
+            networkidle_timeout_ms,
+            on_progress,
+            effective_allow_localhost,
         )
     else:
-        final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
-            await _crawl_async(url, viewport, networkidle_timeout_ms, on_progress)
+        crawl_coro = _crawl_async(
+            validated_url,
+            viewport,
+            networkidle_timeout_ms,
+            on_progress,
+            effective_allow_localhost,
+        )
+
+    final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
+        await asyncio.wait_for(crawl_coro, timeout=DEFAULT_CRAWL_TIMEOUT_SECONDS)
+    )
+
+    sanitized_elements: list[DOMElementBox] = []
+    for item in raw_elements:
+        sanitized_elements.append(
+            DOMElementBox(
+                **{
+                    **item,
+                    "text": sanitize_untrusted_text(item.get("text", "")),
+                    "aria_label": sanitize_untrusted_text(item.get("aria_label")) or None,
+                }
+            )
         )
 
     blocked_reason = detect_bot_block(status_code, raw_html)
     (robots_status, robots_exists, robots_content), (llms_status, llms_exists, llms_content) = (
-        await _fetch_site_files(final_url)
+        await _fetch_site_files(final_url, allow_localhost=effective_allow_localhost)
     )
 
     return CrawlResult(
-        url=url,
+        url=validated_url,
         final_url=final_url,
         viewport=viewport,
         screenshot_bytes=screenshot_bytes,
         raw_html=raw_html,
         status_code=status_code,
         blocked_reason=blocked_reason,
-        dom_elements=[DOMElementBox(**item) for item in raw_elements],
+        dom_elements=sanitized_elements,
         robots_txt_status=robots_status,
         robots_txt_exists=robots_exists,
         robots_txt_content=robots_content,

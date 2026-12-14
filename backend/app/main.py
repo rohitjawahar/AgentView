@@ -15,6 +15,7 @@ from app.schemas import AuditRequest, AuditResponse
 from app.services.crawler import ProgressCallback, crawl_page
 from app.services.generator import generate_agent_artifacts
 from app.services.scorer import score_audit
+from app.services.security import SecurityError, allow_localhost_from_env, validate_target_url
 from app.services.standards import analyze_standards
 from app.services.vision_audit import run_vision_audit
 
@@ -44,7 +45,9 @@ app.add_middleware(
 
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+    safe_event = event.replace("\r", "").replace("\n", "").strip() or "message"
+    safe_data = json.dumps(payload, ensure_ascii=False).replace("\r", " ").replace("\n", " ")
+    return f"event: {safe_event}\ndata: {safe_data}\n\n"
 
 
 async def _run_audit_pipeline(
@@ -134,7 +137,14 @@ async def audit_url(request: AuditRequest) -> AuditResponse:
     """Run a full visual legibility and LLM comprehension audit on a public URL."""
     target_url = str(request.url)
     try:
+        validate_target_url(target_url, allow_localhost=allow_localhost_from_env())
+    except SecurityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
         return await _run_audit_pipeline(target_url, request.viewport)
+    except SecurityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=502,

@@ -152,7 +152,9 @@ def local_test_server() -> str:
 
 
 def test_crawler_desktop_and_mobile_end_to_end(local_test_server: str) -> None:
-    desktop_crawl = asyncio.run(crawl_page(f"{local_test_server}/", viewport="desktop"))
+    desktop_crawl = asyncio.run(
+        crawl_page(f"{local_test_server}/", viewport="desktop", allow_localhost=True)
+    )
 
     assert desktop_crawl.viewport == "desktop"
     assert desktop_crawl.robots_txt_status == 200
@@ -192,6 +194,8 @@ def test_crawler_desktop_and_mobile_end_to_end(local_test_server: str) -> None:
     assert "unlabeled_icon_button" in found_categories
 
     # Also verify mobile viewport (390x844)
-    mobile_crawl = asyncio.run(crawl_page(f"{local_test_server}/", viewport="mobile"))
+    mobile_crawl = asyncio.run(
+        crawl_page(f"{local_test_server}/", viewport="mobile", allow_localhost=True)
+    )
     mobile_img = decode_screenshot(mobile_crawl.screenshot_bytes)
     assert mobile_img.shape[:2] == (844, 390)
