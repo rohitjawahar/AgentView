@@ -13,7 +13,7 @@ Consumer discovery and commerce are rapidly shifting from human browser sessions
 1. **Vision-Agent Breakages:** Cookie banners, intrusive modals, low-contrast CTAs, overlapping sticky headers, tiny tap targets, and canvas/image-embedded text cause computer-use agents to misread prices, miss primary actions, or get stuck in navigation loops across desktop and mobile viewports.
 2. **Missing Machine-Readable Context:** Pages frequently lack a `/llms.txt` index, clean semantic Markdown mirrors, or complete `schema.org/Product` JSON-LD markup. Without structured product facts (name, price, availability, SKU, specs), LLMs hallucinate attributes or drop the brand from agentic recommendations.
 
-Teams currently have no unified diagnostic tool to measure how "agent-ready" their site is—or to generate the missing structured artifacts in one workflow.
+Teams currently have no unified diagnostic tool to measure how "agent-ready" their site is - or to generate the missing structured artifacts in one workflow.
 
 ---
 
