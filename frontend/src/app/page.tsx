@@ -253,12 +253,12 @@ function AgentViewWordmark() {
   return (
     <svg
       xmlns="http://www.w3.org/2000/svg"
-      width={180}
-      height={44}
-      viewBox="6 6 196 44"
+      width={225}
+      height={60}
+      viewBox="6 4 196 52"
       fill="none"
       aria-hidden="true"
-      className="shrink-0"
+      className="h-14 w-auto shrink-0"
     >
       <path
         d="M28 8L46 48H38.5L34.5 38.5H21.5L17.5 48H10L28 8ZM23.8 32.5H32.2L28 21.5L23.8 32.5Z"
@@ -729,12 +729,9 @@ export default function HomePage() {
         <VStack gap={6} maxWidth={1280} width="100%" className="mx-auto">
         {/* Hero Backdrop behind Header + URL Bar */}
         <VStack gap={5} className="agentview-hero-backdrop">
-          <VStack gap={1}>
-            <HStack align="center" gap={3}>
-              <h1 className="sr-only">AgentView</h1>
-              <AgentViewWordmark />
-              <Badge label="AI Agent Auditor" variant="info" />
-            </HStack>
+          <VStack gap={2}>
+            <h1 className="sr-only">AgentView</h1>
+            <AgentViewWordmark />
             <Text color="secondary">
               Diagnose vision-agent navigation blockers and generate spec-compliant
               /llms.txt, Markdown mirrors, and schema.org Product JSON-LD.
