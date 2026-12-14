@@ -59,12 +59,22 @@ Teams currently have no unified diagnostic tool to measure how "agent-ready" the
 
 ```text
 AgentView/
+├── SKILL.md                 # AI agent skill instructions (Claude Code, Antigravity, Gemini CLI, Codex, Cursor)
+├── pyproject.toml           # Local package config exposing `agentview` CLI & `agentview-mcp` server
+├── install.ps1 / install.sh # One-step local installer (.venv, Playwright Chromium, agent skill links)
+├── scripts/
+│   ├── run_audit.py         # Headless CLI entrypoint (`agentview audit <url>`)
+│   └── mcp_server.py        # FastMCP stdio server entrypoint (`agentview-mcp`)
+├── references/
+│   └── standards_rubric.md  # Agent-readiness scoring rubric & artifact specifications
+├── assets/
+│   └── agentview-logo.svg   # Static brand logo
 ├── backend/                 # Python 3.11+ FastAPI service (Playwright, OpenCV, EasyOCR, BS4/lxml)
 │   ├── app/
 │   │   ├── main.py          # FastAPI entrypoint (GET /api/health, POST /api/audit)
 │   │   ├── schemas.py       # Pydantic request/response contracts
 │   │   └── services/        # crawler.py, vision_audit.py, standards.py, generator.py, scorer.py
-│   ├── tests/               # Pytest unit, offline fixture, and Playwright integration tests
+│   ├── tests/               # Pytest unit, offline fixture, CLI/MCP skill, and Playwright integration tests
 │   ├── Dockerfile
 │   ├── pyproject.toml
 │   └── requirements.txt
@@ -82,7 +92,44 @@ AgentView/
 
 ---
 
-## 6. Setup & Local Run Instructions
+## 6. Quick Start: Use as an AI Agent Skill (Runs 100% Locally)
+
+Run AgentView directly inside your AI coding agent or desktop chat with zero cloud dependencies (requires **Python 3.10+**).
+
+### 1. Clone & Install
+
+```bash
+git clone https://github.com/rohitjawahar/AgentView.git && cd AgentView
+```
+
+- **Windows (PowerShell):** `.\install.ps1`
+- **macOS / Linux:** `./install.sh`
+
+The installer creates a local `.venv`, installs the `agentview` CLI and `agentview-mcp` server, ensures Playwright Chromium is ready, and links `SKILL.md` into your local agent skill directories.
+
+### 2. Run from Any AI Agent
+
+Open **Claude Code**, **Antigravity**, **Gemini CLI**, **Codex**, or **Cursor** and prompt:
+
+> *"Audit https://example.com with AgentView"*
+
+### 3. Use in Claude Desktop (MCP Server)
+
+To call `audit_url` from normal Claude Desktop chat, add the local `agentview-mcp` entrypoint to your `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "agentview": { "command": "/path/to/AgentView/.venv/bin/agentview-mcp" }
+  }
+}
+```
+
+> **Windows:** set `"command"` to `"C:\\path\\to\\AgentView\\.venv\\Scripts\\agentview-mcp.exe"` (or `"C:\\path\\to\\AgentView\\.venv\\Scripts\\python.exe"` with `"args": ["C:\\path\\to\\AgentView\\scripts\\mcp_server.py"]`).
+
+---
+
+## 7. Run Standalone Web Dashboard
 
 ### Prerequisites
 - **Python 3.11+**
