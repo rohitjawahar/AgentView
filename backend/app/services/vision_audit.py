@@ -36,7 +36,7 @@ _ALLOWED_FALLBACK_TAGS = frozenset(
 
 
 def _safe_single_line(text: str | None) -> str:
-    return " ".join(sanitize_untrusted_text(text).splitlines()).strip()
+    return " ".join(sanitize_untrusted_text(text).splitlines()).strip()[:200]
 
 
 def _safe_element_label(el: DOMElementBox) -> str:
@@ -368,20 +368,76 @@ class FastVisionAuditProvider(VisionAuditProvider):
                         )
                     )
 
-            if el.element_type == "button" and w >= 12 and h >= 12 and not has_ocr:
+            safe_tag = (el.tag or "").strip().lower()
+            safe_text = _safe_single_line(el.text)
+            has_accessible_label = bool(el.has_accessible_label or safe_aria)
+
+            if el.element_type == "input" and w >= 12 and h >= 12:
+                if not has_accessible_label:
+                    tag_display = (
+                        f"<{safe_tag}>" if safe_tag in {"input", "select", "textarea"} else "form input"
+                    )
+                    issues.append(
+                        VisualIssue(
+                            severity="P1",
+                            category="unlabeled_icon_button",
+                            description=(
+                                f"Unlabeled {tag_display} lacks a <label>, aria-label, or aria-labelledby."
+                            ),
+                            bbox=list(el.bbox),
+                        )
+                    )
+            elif el.element_type == "button" and w >= 12 and h >= 12 and not has_ocr:
                 has_contour = any(compute_iou(el.bbox, c) >= 0.15 for c in ui_contours)
                 note = " (salient icon contour detected)" if has_contour else ""
-                issues.append(
-                    VisualIssue(
-                        severity="P2" if safe_aria else "P1",
-                        category="unlabeled_icon_button",
-                        description=(
-                            f"Icon-only button has zero visible OCR text{note}"
-                            + (f"; DOM aria-label '{safe_aria}' exists." if safe_aria else " and no aria-label.")
-                        ),
-                        bbox=list(el.bbox),
+                if safe_tag in {"div", "span"}:
+                    if not safe_text:
+                        if has_accessible_label:
+                            issues.append(
+                                VisualIssue(
+                                    severity="P2",
+                                    category="unlabeled_icon_button",
+                                    description=(
+                                        f"Clickable non-semantic <{safe_tag}> has zero visible OCR text{note}"
+                                        + (
+                                            f"; accessible label '{safe_aria}' exists."
+                                            if safe_aria
+                                            else "; accessible label exists."
+                                        )
+                                    ),
+                                    bbox=list(el.bbox),
+                                )
+                            )
+                        else:
+                            issues.append(
+                                VisualIssue(
+                                    severity="P1",
+                                    category="unlabeled_icon_button",
+                                    description=(
+                                        f"Clickable non-semantic <{safe_tag}> has zero visible OCR text{note} "
+                                        "and lacks an accessible name (add aria-label, aria-labelledby, or visible text)."
+                                    ),
+                                    bbox=list(el.bbox),
+                                )
+                            )
+                else:
+                    issues.append(
+                        VisualIssue(
+                            severity="P2" if has_accessible_label else "P1",
+                            category="unlabeled_icon_button",
+                            description=(
+                                f"Icon-only button has zero visible OCR text{note}"
+                                + (
+                                    f"; DOM aria-label '{safe_aria}' exists."
+                                    if safe_aria
+                                    else "; accessible label exists."
+                                    if has_accessible_label
+                                    else " and no aria-label."
+                                )
+                            ),
+                            bbox=list(el.bbox),
+                        )
                     )
-                )
 
         # Remaining OCR text regions not already checked via interactive DOM boxes
         for ocr in ocr_regions:

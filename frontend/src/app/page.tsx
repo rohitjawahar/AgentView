@@ -66,6 +66,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   visual_occlusion: "Blocked by Overlay",
   unlabeled_icon_button: "Unlabeled Button",
   agent_blocked: "Bot / WAF Block",
+  json_ld_mismatch: "JSON-LD Mismatch",
 };
 
 const RECOMMENDED_FIXES: Record<string, string> = {
@@ -79,6 +80,14 @@ const RECOMMENDED_FIXES: Record<string, string> = {
     "Add a clear aria-label or visible text so AI agents know what this control does.",
   agent_blocked:
     "Allowlist verified AI crawlers or serve a clean /llms.txt and Markdown mirror.",
+  json_ld_mismatch:
+    "Update JSON-LD Product/Offer price, currency, and name to match the visible page heading and pricing.",
+};
+
+const SEVERITY_ORDER: Record<IssueSeverity, number> = {
+  P0: 0,
+  P1: 1,
+  P2: 2,
 };
 
 const HERO_GAUGE_RADIUS = 36;
@@ -106,12 +115,64 @@ function getRecommendedFix(category: string): string {
   );
 }
 
+function hasSpatialBbox(bbox: number[]): boolean {
+  return (
+    bbox.length >= 4 &&
+    Number.isFinite(bbox[0]) &&
+    Number.isFinite(bbox[1]) &&
+    Number.isFinite(bbox[2]) &&
+    Number.isFinite(bbox[3]) &&
+    bbox[2] > 0 &&
+    bbox[3] > 0
+  );
+}
+
+function sanitizeMarkdownText(value: string): string {
+  return value
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(
+      /[\u0000-\u001f\u007f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g,
+      ""
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\\/g, "\\\\")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/`/g, "\\`");
+}
+
+function sanitizeTargetUrl(url: string | null): string {
+  if (!url) return "unknown";
+  const cleaned = url
+    .replace(
+      /[\u0000-\u001f\u007f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\s`<>]/g,
+      ""
+    )
+    .slice(0, 500);
+  return cleaned || "unknown";
+}
+
+function extractSafeHost(safeUrl: string): string {
+  try {
+    const parsed = new URL(safeUrl);
+    return sanitizeTargetUrl(parsed.host);
+  } catch {
+    return safeUrl;
+  }
+}
+
+function normalizeScore(score: number): number {
+  return Number.isFinite(score) ? Math.max(0, Math.min(100, Math.round(score))) : 0;
+}
+
 function buildFixSpec(url: string | null, issue: IndexedIssue): string {
   const cleanedImpact = formatIssueDescription(issue.description);
-  const bboxText =
-    issue.bbox.length >= 4
-      ? `x=${issue.bbox[0]}, y=${issue.bbox[1]}, width=${issue.bbox[2]}px, height=${issue.bbox[3]}px`
-      : "n/a";
+  const bboxText = hasSpatialBbox(issue.bbox)
+    ? `x=${issue.bbox[0]}, y=${issue.bbox[1]}, width=${issue.bbox[2]}px, height=${issue.bbox[3]}px`
+    : "n/a";
   return [
     `URL: ${url ?? "unknown"}`,
     `Severity: ${issue.severity}`,
@@ -120,6 +181,147 @@ function buildFixSpec(url: string | null, issue: IndexedIssue): string {
     `Bounding Box: ${bboxText}`,
     `Recommended Fix: ${getRecommendedFix(issue.category)}`,
   ].join("\n");
+}
+
+function buildEngineeringTicket(
+  url: string | null,
+  viewport: Viewport,
+  result: AuditResponse
+): string {
+  const safeUrl = sanitizeTargetUrl(url);
+  const safeHost = extractSafeHost(safeUrl);
+  const overallScore = normalizeScore(result.overall_score);
+  const visualScore = normalizeScore(result.visual_score);
+  const comprehensionScore = normalizeScore(result.comprehension_score);
+  const viewportLabel =
+    viewport === "mobile" ? "Mobile (390×844)" : "Desktop (1440×900)";
+
+  const sortedIssues = [...result.issues].sort(
+    (a, b) =>
+      (SEVERITY_ORDER[a.severity] ?? 3) - (SEVERITY_ORDER[b.severity] ?? 3)
+  );
+
+  const counts = {
+    P0: sortedIssues.filter((i) => i.severity === "P0").length,
+    P1: sortedIssues.filter((i) => i.severity === "P1").length,
+    P2: sortedIssues.filter((i) => i.severity === "P2").length,
+  };
+  const categories = new Set(sortedIssues.map((i) => i.category));
+
+  const lines: string[] = [
+    `# AgentView Audit: Improve AI Agent Readiness (\`${safeHost}\`)`,
+    "",
+    `- **Target URL:** \`${safeUrl}\``,
+    `- **Viewport:** ${viewportLabel}`,
+    `- **Findings:** ${counts.P0} P0 · ${counts.P1} P1 · ${counts.P2} P2`,
+    "",
+    "## Readiness Scores",
+    "",
+    "| Metric | Score | Status |",
+    "| --- | --- | --- |",
+    `| **Overall** | ${overallScore}/100 | ${scoreMeta(overallScore).label} |`,
+    `| **Visual Navigation** | ${visualScore}/100 | ${scoreMeta(visualScore).label} |`,
+    `| **Product Comprehension** | ${comprehensionScore}/100 | ${scoreMeta(comprehensionScore).label} |`,
+    "",
+    "## Prioritized Findings",
+    "",
+  ];
+
+  if (sortedIssues.length === 0) {
+    lines.push(
+      "No visual navigation or structured-data blockers were detected on this scan.",
+      ""
+    );
+  } else {
+    sortedIssues.forEach((issue, idx) => {
+      const severityTag: IssueSeverity =
+        issue.severity === "P0" ||
+        issue.severity === "P1" ||
+        issue.severity === "P2"
+          ? issue.severity
+          : "P2";
+      const safeCategory =
+        sanitizeMarkdownText(getCategoryLabel(issue.category)) || "Issue";
+      const safeImpact =
+        sanitizeMarkdownText(formatIssueDescription(issue.description)) ||
+        "See audit screenshot for details.";
+      const safeFix = sanitizeMarkdownText(getRecommendedFix(issue.category));
+
+      lines.push(`### ${idx + 1}. [${severityTag}] ${safeCategory}`);
+      lines.push(`- **Agent Impact:** ${safeImpact}`);
+      if (hasSpatialBbox(issue.bbox)) {
+        const [x, y, w, h] = issue.bbox.map((n) => Math.round(n));
+        lines.push(`- **Coordinates:** \`x=${x}, y=${y}, ${w}x${h}px\``);
+      }
+      lines.push(`- **Recommended Fix:** ${safeFix}`);
+      lines.push("");
+    });
+  }
+
+  const criteria: string[] = [];
+  if (counts.P0 > 0) {
+    criteria.push(
+      `- [ ] Resolve all ${counts.P0} P0 critical blocker${counts.P0 > 1 ? "s" : ""} obstructing AI agent navigation or content access.`
+    );
+  }
+  if (counts.P1 > 0) {
+    criteria.push(
+      `- [ ] Resolve all ${counts.P1} P1 high-priority issue${counts.P1 > 1 ? "s" : ""} affecting agent comprehension or control usability.`
+    );
+  }
+  if (counts.P2 > 0) {
+    criteria.push(
+      `- [ ] Address remaining ${counts.P2} P2 visual friction item${counts.P2 > 1 ? "s" : ""} where feasible.`
+    );
+  }
+  if (categories.has("agent_blocked")) {
+    criteria.push(
+      "- [ ] Allowlist verified AI crawlers or expose an unobstructed `/llms.txt` and Markdown mirror without bot/WAF challenges."
+    );
+  }
+  if (categories.has("json_ld_mismatch")) {
+    criteria.push(
+      "- [ ] Sync schema.org JSON-LD Product/Offer name, price, and currency with the visible page heading and pricing."
+    );
+  }
+  if (categories.has("visual_occlusion")) {
+    criteria.push(
+      "- [ ] Ensure sticky banners, cookie prompts, and modals do not overlap interactive buttons, links, or form controls."
+    );
+  }
+  if (categories.has("low_contrast")) {
+    criteria.push(
+      "- [ ] Raise flagged text and control contrast to at least 4.5:1 WCAG AA."
+    );
+  }
+  if (categories.has("tiny_click_target")) {
+    criteria.push(
+      "- [ ] Increase flagged interactive click/tap targets to at least 32×32px."
+    );
+  }
+  if (categories.has("unlabeled_icon_button")) {
+    criteria.push(
+      "- [ ] Add accessible names (`aria-label`, `aria-labelledby`, associated `<label>`, or visible text) to all flagged interactive controls."
+    );
+  }
+  if (visualScore < 80) {
+    criteria.push(
+      `- [ ] Raise Visual Navigation score from ${visualScore}/100 to >= 80/100.`
+    );
+  }
+  if (comprehensionScore < 80) {
+    criteria.push(
+      `- [ ] Deploy \`/llms.txt\`, Markdown mirror, and valid Product JSON-LD to raise Product Comprehension score from ${comprehensionScore}/100 to >= 80/100.`
+    );
+  }
+  criteria.push(
+    overallScore >= 80 && counts.P0 === 0
+      ? `- [ ] Re-run AgentView audit on \`${safeUrl}\` (${viewportLabel}) and confirm Overall score remains >= 80/100 with zero P0 blockers.`
+      : `- [ ] Re-run AgentView audit on \`${safeUrl}\` (${viewportLabel}) and confirm Overall score reaches >= 80/100 with zero P0 blockers.`
+  );
+
+  lines.push("## Acceptance Criteria", "", ...criteria);
+  return lines.join("\n");
 }
 
 function scoreMeta(score: number | null): {
@@ -505,6 +707,7 @@ export default function HomePage() {
   const eventSourceRef = useRef<EventSource | null>(null);
   const liveViewportRef = useRef<HTMLDivElement | null>(null);
   const issueCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const copyTimerRef = useRef<number | null>(null);
 
   const [urlInput, setUrlInput] = useState("");
   const [isUrlFocused, setIsUrlFocused] = useState(false);
@@ -548,6 +751,9 @@ export default function HomePage() {
   useEffect(() => {
     return () => {
       eventSourceRef.current?.close();
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
   }, []);
 
@@ -560,12 +766,19 @@ export default function HomePage() {
     }
   }, [frameSeq]);
 
+  let nextPinNumber = 1;
   const indexedIssues: IndexedIssue[] = (auditResult?.issues ?? []).map(
-    (issue, idx) => ({
-      ...issue,
-      id: `${issue.severity}-${issue.category}-${idx}`,
-      pinNumber: idx < 8 && issue.bbox.length >= 4 ? idx + 1 : null,
-    })
+    (issue, idx) => {
+      const pinNumber =
+        nextPinNumber <= 8 && hasSpatialBbox(issue.bbox)
+          ? nextPinNumber++
+          : null;
+      return {
+        ...issue,
+        id: `${issue.severity}-${issue.category}-${idx}`,
+        pinNumber,
+      };
+    }
   );
   const pinnedIssues = indexedIssues.filter((i) => i.pinNumber !== null);
 
@@ -581,14 +794,17 @@ export default function HomePage() {
 
   const blockedIssue = indexedIssues.find((i) => i.category === "agent_blocked");
 
-  const handleCopy = async (key: string, content: string) => {
+  const handleCopy = async (key: string, content: string, resetMs = 1800) => {
     try {
       await navigator.clipboard.writeText(content);
       setCopiedKey(key);
-      window.setTimeout(
-        () => setCopiedKey((cur) => (cur === key ? null : cur)),
-        1800
-      );
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+        copyTimerRef.current = null;
+      }, resetMs);
     } catch {
       setCopiedKey(null);
     }
@@ -1288,7 +1504,7 @@ export default function HomePage() {
                                 <Text weight="semibold">
                                   {getCategoryLabel(issue.category)}
                                 </Text>
-                                {issue.bbox.length >= 4 && (
+                                {hasSpatialBbox(issue.bbox) && (
                                   <span className="font-mono text-xs tabular-nums text-slate-500">
                                     x={issue.bbox[0]}, y={issue.bbox[1]} (
                                     {issue.bbox[2]}×{issue.bbox[3]}px)
@@ -1342,7 +1558,27 @@ export default function HomePage() {
                       </Text>
                     </VStack>
 
-                    <HStack gap={2}>
+                    <HStack gap={2} wrap="wrap">
+                      <Button
+                        label={
+                          copiedKey === "engineering-ticket"
+                            ? "Ticket Copied!"
+                            : "Copy Engineering Ticket"
+                        }
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          handleCopy(
+                            "engineering-ticket",
+                            buildEngineeringTicket(
+                              auditedUrl,
+                              viewport,
+                              auditResult
+                            ),
+                            2000
+                          )
+                        }
+                      />
                       <Button
                         label={
                           copiedKey === `artifact-${activeArtifact.key}`

@@ -120,8 +120,14 @@ async def audit_url(
         is_blocked=is_blocked,
     )
 
+    combined_issues = list(vision_result.issues)
+    if not is_blocked:
+        combined_issues.extend(standards_result.consistency_issues)
+    severity_order = {"P0": 0, "P1": 1, "P2": 2}
+    combined_issues.sort(key=lambda issue: (severity_order.get(issue.severity, 3), issue.category))
+
     issue_counts: dict[str, int] = {"P0": 0, "P1": 0, "P2": 0}
-    for issue in vision_result.issues:
+    for issue in combined_issues:
         if issue.severity in issue_counts:
             issue_counts[issue.severity] += 1
 
@@ -132,7 +138,7 @@ async def audit_url(
             "description": _truncate(issue.description, MAX_ISSUE_DESCRIPTION_CHARS),
             "bbox": [int(v) for v in issue.bbox[:4]],
         }
-        for issue in vision_result.issues[:MAX_TOP_ISSUES]
+        for issue in combined_issues[:MAX_TOP_ISSUES]
     ]
 
     return {

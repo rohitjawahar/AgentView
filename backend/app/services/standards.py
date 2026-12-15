@@ -11,6 +11,9 @@ from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
 
+from app.schemas import VisualIssue
+from app.services.security import sanitize_untrusted_text
+
 COMMON_AI_USER_AGENTS: tuple[str, ...] = (
     "GPTBot",
     "OAI-SearchBot",
@@ -37,6 +40,11 @@ _PRICING_CONTEXT_RE = re.compile(
 )
 _PRICING_CONTEXT_WINDOW = 80
 _CURRENCY_SYMBOLS = {"$": "USD", "€": "EUR", "£": "GBP"}
+_NUMERIC_PRICE_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_LD_PRICE_FULL_RE = re.compile(
+    r"^(?:(?:\$|€|£|USD|EUR|GBP)\s*)?(\d+(?:,\d{3})*(?:\.\d+)?)(?:\s*(?:USD|EUR|GBP))?$",
+    re.IGNORECASE,
+)
 _SOFTWARE_HINT_RE = re.compile(
     r"\b(saas|api|sdk|cloud|workspace|platform|software|app|dashboard|automation|developer|ai agent)\b",
     re.IGNORECASE,
@@ -147,10 +155,52 @@ class StandardsAuditResult:
     facts: ExtractedFacts
     llms_txt: LlmsTxtCheck
     robots_ai: RobotsAiCheck
+    consistency_issues: list[VisualIssue] = field(default_factory=list)
 
 
 def _clean(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip()
+    return re.sub(r"\s+", " ", "" if value is None else str(value)).strip()
+
+
+def _safe_snippet(value: Any, limit: int = 200) -> str:
+    cleaned = sanitize_untrusted_text("" if value is None else str(value))
+    single_line = " ".join(cleaned.splitlines()).strip()
+    return single_line[:limit].strip()
+
+
+def _normalize_alnum(text: str) -> str:
+    return "".join(ch for ch in text.lower() if ch.isalnum())
+
+
+def _parse_ld_numeric_price(value: Any) -> float | None:
+    cleaned = _clean(value)
+    if not cleaned:
+        return None
+    match = _LD_PRICE_FULL_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _parse_visible_numeric_price(signal: str) -> float | None:
+    match = _NUMERIC_PRICE_RE.search(signal)
+    if not match:
+        return None
+    try:
+        return float(match.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _extract_currency_from_signal(signal: str) -> str | None:
+    for sym, code in _CURRENCY_SYMBOLS.items():
+        if sym in signal:
+            return code
+    curr_match = re.search(r"\b(USD|EUR|GBP)\b", signal, re.IGNORECASE)
+    return curr_match.group(1).upper() if curr_match else None
 
 
 def _dedupe(items: list[str]) -> list[str]:
@@ -265,6 +315,8 @@ def _extract_facts(
     json_ld: JsonLdSummary,
     og: OpenGraphData,
     headings: HeadingHierarchy,
+    *,
+    visible_pricing_out: list[str] | None = None,
 ) -> ExtractedFacts:
     for noise in soup(["script", "style", "noscript", "svg", "template"]):
         noise.decompose()
@@ -327,10 +379,7 @@ def _extract_facts(
     price_currency = _clean(offer.get("priceCurrency")).upper() or None
     availability = _clean(offer.get("availability")) or None
 
-    pricing_signals: list[str] = []
-    if price:
-        pricing_signals.append(f"{price_currency} {price}".strip() if price_currency else price)
-
+    visible_pricing_signals: list[str] = []
     block_tags = {"p", "li", "td", "dd", "div"}
     for el in main.find_all(block_tags):
         if el.find_parent(["nav", "footer", "header"]):
@@ -348,7 +397,15 @@ def _extract_facts(
             start = max(0, match.start() - _PRICING_CONTEXT_WINDOW)
             end = min(len(block_text), match.end() + _PRICING_CONTEXT_WINDOW)
             if sec_is_pricing or _PRICING_CONTEXT_RE.search(block_text[start:end]):
-                pricing_signals.append(_clean(match.group(0)))
+                visible_pricing_signals.append(_clean(match.group(0)))
+    visible_pricing_signals = _dedupe(visible_pricing_signals)
+    if visible_pricing_out is not None:
+        visible_pricing_out.extend(visible_pricing_signals)
+
+    pricing_signals: list[str] = []
+    if price:
+        pricing_signals.append(f"{price_currency} {price}".strip() if price_currency else price)
+    pricing_signals.extend(visible_pricing_signals)
     pricing_signals = _dedupe(pricing_signals)[:8]
 
     if price is None and pricing_signals:
@@ -487,6 +544,82 @@ def analyze_robots_txt_for_ai(
     )
 
 
+def _check_json_ld_consistency(
+    json_ld: JsonLdSummary,
+    headings: HeadingHierarchy,
+    visible_pricing_signals: list[str],
+) -> list[VisualIssue]:
+    """Cross-validate JSON-LD Offer price/currency and Product/App name against visible page content."""
+    issues: list[VisualIssue] = []
+
+    offer = json_ld.offer_data
+    ld_price_str = _clean(offer.get("price")) or _clean(offer.get("lowPrice")) or None
+    ld_currency = _safe_snippet(offer.get("priceCurrency")).upper() or None
+
+    if ld_price_str and visible_pricing_signals:
+        ld_num = _parse_ld_numeric_price(ld_price_str)
+        visible_parsed = [
+            (sig, v_num)
+            for sig in visible_pricing_signals
+            if (v_num := _parse_visible_numeric_price(sig)) is not None
+        ]
+        if ld_num is not None and visible_parsed and not any(ld_num == v_num for _, v_num in visible_parsed):
+            visible_display = _safe_snippet(", ".join(sig for sig, _ in visible_parsed[:3]))
+            ld_raw_display = f"{ld_currency} {ld_price_str}".strip() if ld_currency else ld_price_str
+            ld_display = _safe_snippet(ld_raw_display)
+            issues.append(
+                VisualIssue(
+                    severity="P1",
+                    category="json_ld_mismatch",
+                    description=(
+                        f"JSON-LD Offer.price mismatch: visible page shows '{visible_display}' "
+                        f"vs. JSON-LD '{ld_display}'. Update JSON-LD Offer.price to match the visible page price."
+                    ),
+                    bbox=[0, 0, 0, 0],
+                )
+            )
+
+    if ld_currency and visible_pricing_signals:
+        visible_currencies = _dedupe(
+            [c for sig in visible_pricing_signals if (c := _extract_currency_from_signal(sig)) is not None]
+        )
+        if visible_currencies and ld_currency not in visible_currencies:
+            safe_vis_curr = _safe_snippet(", ".join(visible_currencies[:3]))
+            safe_ld_curr = _safe_snippet(ld_currency)
+            issues.append(
+                VisualIssue(
+                    severity="P1",
+                    category="json_ld_mismatch",
+                    description=(
+                        f"JSON-LD Offer.priceCurrency mismatch: visible page uses '{safe_vis_curr}' "
+                        f"vs. JSON-LD '{safe_ld_curr}'. Update JSON-LD Offer.priceCurrency to match the visible page currency."
+                    ),
+                    bbox=[0, 0, 0, 0],
+                )
+            )
+
+    raw_ld_name = _clean(json_ld.product_data.get("name"))
+    if raw_ld_name and headings.h1_texts:
+        safe_ld_name = _safe_snippet(raw_ld_name)
+        safe_h1 = _safe_snippet(headings.h1_texts[0])
+        norm_ld = _normalize_alnum(safe_ld_name)
+        norm_h1 = _normalize_alnum(safe_h1)
+        if norm_ld and norm_h1 and norm_ld not in norm_h1 and norm_h1 not in norm_ld:
+            issues.append(
+                VisualIssue(
+                    severity="P1",
+                    category="json_ld_mismatch",
+                    description=(
+                        f"JSON-LD name mismatch: JSON-LD '{safe_ld_name}' does not match "
+                        f"visible H1 '{safe_h1}'. Align JSON-LD name with the visible H1 heading."
+                    ),
+                    bbox=[0, 0, 0, 0],
+                )
+            )
+
+    return issues
+
+
 def analyze_standards(
     *,
     html: str,
@@ -502,7 +635,20 @@ def analyze_standards(
     json_ld = parse_json_ld(soup)
     open_graph = parse_open_graph(soup)
     headings = parse_headings(soup)
-    facts = _extract_facts(soup, url, json_ld, open_graph, headings)
+    visible_pricing_signals: list[str] = []
+    facts = _extract_facts(
+        soup,
+        url,
+        json_ld,
+        open_graph,
+        headings,
+        visible_pricing_out=visible_pricing_signals,
+    )
+    consistency_issues = _check_json_ld_consistency(
+        json_ld=json_ld,
+        headings=headings,
+        visible_pricing_signals=visible_pricing_signals,
+    )
 
     return StandardsAuditResult(
         url=url,
@@ -516,4 +662,5 @@ def analyze_standards(
             status_code=robots_txt_status,
             content=robots_txt_content,
         ),
+        consistency_issues=consistency_issues,
     )

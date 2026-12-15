@@ -114,6 +114,12 @@ async def _run_audit_pipeline(
         is_blocked=is_blocked,
     )
 
+    combined_issues = list(vision_result.issues)
+    if not is_blocked:
+        combined_issues.extend(standards_result.consistency_issues)
+    severity_order = {"P0": 0, "P1": 1, "P2": 2}
+    combined_issues.sort(key=lambda issue: (severity_order.get(issue.severity, 3), issue.category))
+
     original_image_base64 = base64.b64encode(crawl_result.screenshot_bytes).decode("ascii")
     sanitized_issues = [
         issue.model_copy(
@@ -122,7 +128,7 @@ async def _run_audit_pipeline(
                 or "Visual legibility issue detected."
             }
         )
-        for issue in vision_result.issues
+        for issue in combined_issues
     ]
 
     return AuditResponse(

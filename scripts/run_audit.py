@@ -279,6 +279,12 @@ async def run_headless_audit(
         is_blocked=is_blocked,
     )
 
+    combined_issues = list(vision_result.issues)
+    if not is_blocked:
+        combined_issues.extend(standards_result.consistency_issues)
+    severity_order = {"P0": 0, "P1": 1, "P2": 2}
+    combined_issues.sort(key=lambda issue: (severity_order.get(issue.severity, 3), issue.category))
+
     serialized_issues = [
         {
             "severity": issue.severity,
@@ -286,9 +292,9 @@ async def run_headless_audit(
             "description": sanitize_untrusted_text(issue.description),
             "bbox": list(issue.bbox),
         }
-        for issue in vision_result.issues
+        for issue in combined_issues
     ]
-    issue_counts = _count_issues(vision_result.issues)
+    issue_counts = _count_issues(combined_issues)
 
     safe_final_url = _sanitize_single_line(crawl_result.final_url) or validated_url
     page_title = _sanitize_single_line(

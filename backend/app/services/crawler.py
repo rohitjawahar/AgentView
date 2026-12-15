@@ -81,6 +81,7 @@ class DOMElementBox:
     role: str | None = None
     text: str = ""
     aria_label: str | None = None
+    has_accessible_label: bool = False
     is_primary_cta: bool = False
     is_overlay: bool = False
     z_index: int = 0
@@ -207,6 +208,61 @@ _EXTRACT_DOM_SCRIPT = """
     return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
   };
 
+  const extractVisibleNodeText = (root, skipControls) => {
+    if (!root || !isVisible(root)) return '';
+    const parts = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parent = node.parentElement;
+      if (!parent || !isVisible(parent)) continue;
+      if (parent.closest('script,style,noscript,template')) continue;
+      if (skipControls && parent.closest('input,select,textarea')) continue;
+      const st = window.getComputedStyle(parent);
+      const fs = parseFloat((st && st.fontSize) || '12');
+      if (!Number.isNaN(fs) && fs <= 0) continue;
+      const txt = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+      if (txt) parts.push(txt);
+    }
+    return parts.join(' ').replace(/\\s+/g, ' ').trim();
+  };
+
+  const resolveLabelledBy = (el) => {
+    const raw = (el.getAttribute('aria-labelledby') || '').trim();
+    if (!raw) return '';
+    const parts = [];
+    for (const id of raw.split(/\\s+/)) {
+      if (!id) continue;
+      const ref = document.getElementById(id);
+      if (!ref) continue;
+      const txt = extractVisibleNodeText(ref, false);
+      if (txt) parts.push(txt);
+    }
+    return parts.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 200);
+  };
+
+  const resolveAssociatedLabel = (el) => {
+    const labels = new Set();
+    if (el.labels && el.labels.length) {
+      for (const lbl of el.labels) labels.add(lbl);
+    }
+    if (el.id && typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      try {
+        for (const lbl of document.querySelectorAll(`label[for="${CSS.escape(el.id)}"]`)) {
+          labels.add(lbl);
+        }
+      } catch (_err) {}
+    }
+    const wrapping = el.closest('label');
+    if (wrapping) labels.add(wrapping);
+    const parts = [];
+    for (const lbl of labels) {
+      const txt = extractVisibleNodeText(lbl, true);
+      if (txt) parts.push(txt);
+    }
+    return parts.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 200);
+  };
+
   const interactiveNodes = document.querySelectorAll(
     'button,a[href],input:not([type="hidden"]),select,textarea,[role="button"],[role="link"],[onclick]'
   );
@@ -226,7 +282,13 @@ _EXTRACT_DOM_SCRIPT = """
     const role = (el.getAttribute('role') || '').toLowerCase() || null;
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const text = !Number.isNaN(fontSize) && fontSize <= 0 ? '' : extractText(el);
-    const ariaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200) || null;
+    const ariaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+    const labelledBy = resolveLabelledBy(el);
+    const associatedLabel = (tag === 'input' || tag === 'select' || tag === 'textarea')
+      ? resolveAssociatedLabel(el)
+      : '';
+    const resolvedAriaLabel = (ariaLabel || labelledBy || associatedLabel).slice(0, 200) || null;
+    const hasAccessibleLabel = Boolean(ariaLabel || associatedLabel || labelledBy);
     const idAndClass = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
 
     const elementType =
@@ -244,7 +306,8 @@ _EXTRACT_DOM_SCRIPT = """
       role,
       element_type: elementType,
       text,
-      aria_label: ariaLabel,
+      aria_label: resolvedAriaLabel,
+      has_accessible_label: hasAccessibleLabel,
       bbox,
       is_primary_cta: elementType === 'button' || inputType === 'submit' || CTA_TEXT.test(text) || CTA_CLASS.test(idAndClass),
       is_overlay: false,
@@ -279,13 +342,15 @@ _EXTRACT_DOM_SCRIPT = """
       if (el === node || el.contains(node)) containedIds.push(nodeId);
     }
 
+    const overlayAriaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200) || null;
     records.push({
       element_id: `ov_${counter++}`,
       tag: el.tagName.toLowerCase(),
       role,
       element_type: 'overlay',
       text: extractText(el),
-      aria_label: (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200) || null,
+      aria_label: overlayAriaLabel,
+      has_accessible_label: Boolean(overlayAriaLabel),
       bbox,
       is_primary_cta: false,
       is_overlay: true,
@@ -619,12 +684,19 @@ async def crawl_page(
 
     sanitized_elements: list[DOMElementBox] = []
     for item in raw_elements:
+        sanitized_text = " ".join(sanitize_untrusted_text(item.get("text", "")).splitlines()).strip()[:200]
+        sanitized_aria = (
+            " ".join(sanitize_untrusted_text(item.get("aria_label")).splitlines()).strip()[:200]
+            or None
+        )
+        has_accessible_label = bool(item.get("has_accessible_label", False)) and bool(sanitized_aria)
         sanitized_elements.append(
             DOMElementBox(
                 **{
                     **item,
-                    "text": sanitize_untrusted_text(item.get("text", "")),
-                    "aria_label": sanitize_untrusted_text(item.get("aria_label")) or None,
+                    "text": sanitized_text,
+                    "aria_label": sanitized_aria,
+                    "has_accessible_label": has_accessible_label,
                 }
             )
         )
