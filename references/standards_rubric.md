@@ -108,14 +108,14 @@ Checked AI user-agents (8): `GPTBot`, `OAI-SearchBot`, `ChatGPT-User`, `ClaudeBo
 
 ### Pillar 4: Extractable Product & Pricing Facts (`0–25` pts)
 
-Evaluates deterministic extraction from JSON-LD, Open Graph/meta tags, and `<main>` / `<article>` / `<body>` (excluding `<nav>`, `<header>`, `<footer>`):
+Evaluates deterministic extraction from JSON-LD, Open Graph/meta tags, and `<main>` -> `<article>` -> `<body>` (after stripping `<script>`, `<style>`, `<noscript>`, `<svg>`, `<template>` and excluding elements inside `<nav>`, `<header>`, `<footer>`):
 
 | Criterion | Points | Exact Check |
 | :--- | :---: | :--- |
 | Product / page name | `+4` | Resolved from JSON-LD `name` -> first `<h1>` -> `og:title` -> `<title>` |
 | Description | `+4` | Resolved from JSON-LD `description` -> `og:description` -> `<meta name="description">` -> first main `<p>` (25–500 chars) |
-| Pricing signal | `+9` | JSON-LD `Offer.price` / `lowPrice` **OR** visible price match (`$`, `€`, `£`, `USD`, `EUR`, `GBP`) near pricing context keywords (`plan`, `pricing`, `/mo`, `per user`, `tier`, `subscription`, etc.) |
-| Feature bullets | `+8` / `+4` / `0` | Main-content `<li>` items (8–220 chars, non-link-only): `>= 2` features (`+8`), `1` feature (`+4`), `0` (`0`) |
+| Pricing signal | `+9` | JSON-LD `Offer.price` / `lowPrice` **OR** visible price match (`$`, `€`, `£`, `USD`, `EUR`, `GBP`) inside a leaf `p`/`li`/`td`/`dd`/`div` block whose enclosing `<section>`/`<article>` `<h2>`/`<h3>` OR `±80`-char window matches pricing context keywords (`/mo`, `/month`, `/yr`, `/year`, `/user`, `/seat`, `/wk`, `/week`, `plan`, `plans`, `tier`, `tiers`, `pricing`, `price`, `priced`, `per month\|year\|user\|seat\|unit\|transaction`, `billed monthly\|annually\|yearly`, `free`, `enterprise`, `fee`, `fees`, `starting at`, `subscription`, `pro`, `starter`) |
+| Feature bullets | `+8` / `+4` / `0` | Main-content `<li>` items (`8–220` chars, not a single link covering the whole `<li>`, and either `>= 3` words or inside a section whose `<h2>`/`<h3>` matches `feature\|benefit\|capabilit\|why\|what you get\|included\|spec\|highlight\|how it works\|plan`): `>= 2` features (`+8`), `1` feature (`+4`), `0` (`0`) |
 
 ---
 
