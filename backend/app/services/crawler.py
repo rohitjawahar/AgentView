@@ -9,8 +9,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import cv2
 import numpy as np
@@ -26,8 +26,10 @@ from playwright.sync_api import (
 
 from app.services.security import (
     DEFAULT_CRAWL_TIMEOUT_SECONDS,
+    DEFAULT_MAX_REDIRECTS,
     MAX_HTML_BYTES,
-    VISIBLE_DOM_EXTRACT_JS,
+    PRUNE_INVISIBLE_DOM_JS,
+    SecurityError,
     allow_localhost_from_env,
     install_ssrf_route_guard,
     sanitize_untrusted_text,
@@ -200,7 +202,7 @@ _EXTRACT_DOM_SCRIPT = """
   const extractText = (el) => {
     const tag = el.tagName.toLowerCase();
     if (tag === 'input' || tag === 'textarea') {
-      return (el.value || el.getAttribute('placeholder') || '').trim().slice(0, 200);
+      return (el.value || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
     }
     return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
   };
@@ -224,7 +226,7 @@ _EXTRACT_DOM_SCRIPT = """
     const role = (el.getAttribute('role') || '').toLowerCase() || null;
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const text = !Number.isNaN(fontSize) && fontSize <= 0 ? '' : extractText(el);
-    const ariaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim() || null;
+    const ariaLabel = (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200) || null;
     const idAndClass = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''}`;
 
     const elementType =
@@ -283,7 +285,7 @@ _EXTRACT_DOM_SCRIPT = """
       role,
       element_type: 'overlay',
       text: extractText(el),
-      aria_label: (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim() || null,
+      aria_label: (el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 200) || null,
       bbox,
       is_primary_cta: false,
       is_overlay: true,
@@ -297,6 +299,52 @@ _EXTRACT_DOM_SCRIPT = """
 """
 
 
+class _SSRFSafeRedirectHandler(HTTPRedirectHandler):
+    """HTTPRedirectHandler that caps redirect hops and validates every target URL."""
+
+    def __init__(
+        self,
+        *,
+        allow_localhost: bool,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    ) -> None:
+        self.allow_localhost = allow_localhost
+        self.max_redirects = max_redirects
+        self.max_redirections = max_redirects
+        self._hops = 0
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        self._hops += 1
+        if self._hops > self.max_redirects:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise URLError(f"Too many redirects (>{self.max_redirects})")
+
+        resolved_url = urljoin(req.full_url, newurl)
+        try:
+            validated_url = validate_target_url(resolved_url, allow_localhost=self.allow_localhost)
+        except SecurityError as exc:
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise URLError(f"Blocked redirect target: {exc}") from exc
+
+        return super().redirect_request(req, fp, code, msg, headers, validated_url)
+
+
 def _fetch_text_sync(
     url: str,
     allow_localhost: bool,
@@ -304,20 +352,26 @@ def _fetch_text_sync(
 ) -> tuple[int | None, bool, str | None]:
     """Fetch an SSRF-validated text file using stdlib urllib; returns (status, is_200, text)."""
     try:
-        validate_target_url(url, allow_localhost=allow_localhost)
+        validated_url = validate_target_url(url, allow_localhost=allow_localhost)
     except ValueError:
         return None, False, None
 
-    req = Request(url, headers={"User-Agent": _USER_AGENTS["desktop"]})
+    opener = build_opener(
+        _SSRFSafeRedirectHandler(
+            allow_localhost=allow_localhost,
+            max_redirects=DEFAULT_MAX_REDIRECTS,
+        )
+    )
+    req = Request(validated_url, headers={"User-Agent": _USER_AGENTS["desktop"]})
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if status == 200:
                 return status, True, resp.read(1_048_576).decode("utf-8", errors="replace")
             return status, False, None
     except HTTPError as err:
         return err.code, False, None
-    except (URLError, TimeoutError, OSError):
+    except (URLError, SecurityError, TimeoutError, OSError):
         return None, False, None
 
 
@@ -372,10 +426,11 @@ def _crawl_sync(
                 has_touch=bool(vp["has_touch"]),
                 device_scale_factor=1,
                 user_agent=_USER_AGENTS[viewport],
+                service_workers="block",
             )
+            install_ssrf_route_guard(context, allow_localhost=allow_localhost)
             page = context.new_page()
             page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
-            install_ssrf_route_guard(page, allow_localhost=allow_localhost)
 
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
@@ -383,6 +438,8 @@ def _crawl_sync(
                 page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
             except SyncPlaywrightTimeoutError:
                 networkidle_timed_out = True
+
+            validate_target_url(page.url or url, allow_localhost=allow_localhost)
 
             if on_progress is not None:
                 first_jpeg = page.screenshot(type="jpeg", quality=60, full_page=False)
@@ -419,13 +476,12 @@ def _crawl_sync(
                 if steps:
                     page.evaluate("() => window.scrollTo(0, 0)")
 
-            final_url = page.url or url
-            validate_target_url(final_url, allow_localhost=allow_localhost)
+            final_url = validate_target_url(page.url or url, allow_localhost=allow_localhost)
             raw_png = page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
-            raw_html = _cap_html_size(page.content())
-            page.evaluate(VISIBLE_DOM_EXTRACT_JS)
             raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
+            page.evaluate(PRUNE_INVISIBLE_DOM_JS)
+            raw_html = _cap_html_size(page.content())
             context.close()
         finally:
             browser.close()
@@ -457,10 +513,11 @@ async def _crawl_async(
                 has_touch=bool(vp["has_touch"]),
                 device_scale_factor=1,
                 user_agent=_USER_AGENTS[viewport],
+                service_workers="block",
             )
+            await install_ssrf_route_guard(context, allow_localhost=allow_localhost)
             page = await context.new_page()
             page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
-            await install_ssrf_route_guard(page, allow_localhost=allow_localhost)
 
             try:
                 response = await page.goto(
@@ -472,6 +529,8 @@ async def _crawl_async(
                 await page.wait_for_load_state("networkidle", timeout=networkidle_timeout_ms)
             except AsyncPlaywrightTimeoutError:
                 networkidle_timed_out = True
+
+            validate_target_url(page.url or url, allow_localhost=allow_localhost)
 
             if on_progress is not None:
                 first_jpeg = await page.screenshot(type="jpeg", quality=60, full_page=False)
@@ -510,13 +569,12 @@ async def _crawl_async(
                 if steps:
                     await page.evaluate("() => window.scrollTo(0, 0)")
 
-            final_url = page.url or url
-            validate_target_url(final_url, allow_localhost=allow_localhost)
+            final_url = validate_target_url(page.url or url, allow_localhost=allow_localhost)
             raw_png = await page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
-            raw_html = _cap_html_size(await page.content())
-            await page.evaluate(VISIBLE_DOM_EXTRACT_JS)
             raw_elements = await page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
+            await page.evaluate(PRUNE_INVISIBLE_DOM_JS)
+            raw_html = _cap_html_size(await page.content())
             await context.close()
         finally:
             await browser.close()
@@ -576,9 +634,10 @@ async def crawl_page(
         await _fetch_site_files(final_url, allow_localhost=effective_allow_localhost)
     )
 
+    safe_final_url = sanitize_untrusted_text(final_url).replace("\n", "") or validated_url
     return CrawlResult(
         url=validated_url,
-        final_url=final_url,
+        final_url=safe_final_url,
         viewport=viewport,
         screenshot_bytes=screenshot_bytes,
         raw_html=raw_html,

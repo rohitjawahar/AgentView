@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import unicodedata
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,14 +20,15 @@ DEFAULT_MAX_REDIRECTS = 5
 _ALLOWED_SCHEMES = frozenset({"http", "https"})
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
-_BIDI_AND_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 _FAKE_PROMPT_TAG_RE = re.compile(
-    r"</?(?:system|instructions|assistant|user|developer|prompt|tool_call)\b[^>]*>",
+    r"</?(?:system|instructions|assistant|user|developer|prompt|"
+    r"tool_call|tool_response|tool_result|function_call|invoke)\b[^>]*>"
+    r"|<\|im_(?:start|end)\|>",
     re.IGNORECASE,
 )
 _DELIMITER_BREAKOUT_RE = re.compile(r"<<<[\s\S]*?>>>|<<<|>>>")
+_MAX_SANITIZE_PASSES = 10
 
 _FORBIDDEN_SYSTEM_ROOTS_POSIX = frozenset(
     {"/", "/etc", "/usr", "/bin", "/sbin", "/var", "/sys", "/proc", "/dev", "/boot", "/root", "/system", "/library"}
@@ -77,6 +79,66 @@ VISIBLE_DOM_EXTRACT_JS = """
   }
   return { texts, aria_labels: ariaLabels };
 }
+"""
+
+PRUNE_INVISIBLE_DOM_JS = """
+(() => {
+  if (!document.body) return 0;
+  const vw = window.innerWidth || 1440;
+  const maxH = Math.min(Math.max(window.innerHeight || 900, document.documentElement.scrollHeight || 900), 3600);
+  const scrollX = window.scrollX || 0;
+  const scrollY = window.scrollY || 0;
+
+  const isJsonLdScript = (el) =>
+    el.tagName === 'SCRIPT' &&
+    String(el.getAttribute('type') || '').toLowerCase().includes('application/ld+json');
+
+  const isHiddenOrOffscreen = (el) => {
+    for (let cur = el; cur && cur !== document.documentElement; cur = cur.parentElement) {
+      if (cur.hasAttribute('hidden')) return true;
+      if (String(cur.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return true;
+      const st = window.getComputedStyle(cur);
+      if (!st) return true;
+      if (st.display === 'none') return true;
+      const opacity = parseFloat(st.opacity || '1');
+      if (Number.isNaN(opacity) || opacity <= 0.05) return true;
+      if (cur === el) {
+        if (st.visibility === 'hidden' || st.visibility === 'collapse') return true;
+        const fontSize = parseFloat(st.fontSize || '12');
+        if (!Number.isNaN(fontSize) && fontSize <= 0) return true;
+      } else if (st.overflow === 'hidden' || st.overflow === 'clip') {
+        const curRect = cur.getBoundingClientRect();
+        if (!curRect || curRect.width <= 0 || curRect.height <= 0) return true;
+      }
+    }
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return true;
+    const absLeft = rect.left + scrollX;
+    const absRight = rect.right + scrollX;
+    const absTop = rect.top + scrollY;
+    const absBottom = rect.bottom + scrollY;
+    if (absRight <= 0 || absBottom <= 0 || absLeft >= vw || absTop >= maxH) return true;
+    return false;
+  };
+
+  let removed = 0;
+  const elements = Array.from(document.body.querySelectorAll('*')).reverse();
+  for (const el of elements) {
+    if (isJsonLdScript(el)) continue;
+    if (!isHiddenOrOffscreen(el)) continue;
+    if (el.children.length > 0) {
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          child.remove();
+        }
+      }
+      continue;
+    }
+    el.remove();
+    removed += 1;
+  }
+  return removed;
+})()
 """
 
 
@@ -236,12 +298,12 @@ def _is_request_blocked(request: Any, *, allow_localhost: bool, max_redirects: i
 
 
 def install_ssrf_route_guard(
-    page: Any,
+    target: Any,
     allow_localhost: bool = False,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
 ) -> Any:
-    """Install a Playwright route("**/*", ...) SSRF & redirect guard on a sync or async page."""
-    if inspect.iscoroutinefunction(page.route):
+    """Install a Playwright route("**/*", ...) SSRF & redirect guard on a sync or async BrowserContext or Page."""
+    if inspect.iscoroutinefunction(target.route):
         async def _async_handler(route: Any, request: Any = None) -> None:
             req = request or route.request
             if _is_request_blocked(req, allow_localhost=allow_localhost, max_redirects=max_redirects):
@@ -249,7 +311,7 @@ def install_ssrf_route_guard(
                 return
             await route.continue_()
 
-        return page.route("**/*", _async_handler)
+        return target.route("**/*", _async_handler)
 
     def _sync_handler(route: Any, request: Any = None) -> None:
         req = request or route.request
@@ -258,19 +320,38 @@ def install_ssrf_route_guard(
             return
         route.continue_()
 
-    return page.route("**/*", _sync_handler)
+    return target.route("**/*", _sync_handler)
+
+
+def _is_invisible_unicode(ch: str) -> bool:
+    if ch == "\n":
+        return False
+    cp = ord(ch)
+    if (
+        0xE0000 <= cp <= 0xE007F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or ch in ("\u2028", "\u2029")
+    ):
+        return True
+    return unicodedata.category(ch) in {"Cf", "Cc"}
 
 
 def sanitize_untrusted_text(text: str | None) -> str:
-    """Strip invisible BiDi/zero-width Unicode, control chars, HTML comments, and prompt tags."""
+    """Strip invisible Unicode, control chars, HTML comments, prompt tags, and delimiter tokens."""
     if not text:
         return ""
-    cleaned = _HTML_COMMENT_RE.sub("", text)
-    cleaned = _BIDI_AND_ZERO_WIDTH_RE.sub("", cleaned)
-    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _CONTROL_CHARS_RE.sub("", cleaned)
-    cleaned = _FAKE_PROMPT_TAG_RE.sub("", cleaned)
-    cleaned = _DELIMITER_BREAKOUT_RE.sub("", cleaned)
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(ch for ch in cleaned if not _is_invisible_unicode(ch))
+
+    for _ in range(_MAX_SANITIZE_PASSES):
+        updated = _HTML_COMMENT_RE.sub(" ", cleaned)
+        updated = _FAKE_PROMPT_TAG_RE.sub(" ", updated)
+        updated = _DELIMITER_BREAKOUT_RE.sub(" ", updated)
+        if updated == cleaned:
+            break
+        cleaned = updated
+
     return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 

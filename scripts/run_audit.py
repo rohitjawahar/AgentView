@@ -42,7 +42,6 @@ from app.services.generator import generate_agent_artifacts  # noqa: E402
 from app.services.scorer import score_audit  # noqa: E402
 from app.services.security import (  # noqa: E402
     SecurityError,
-    allow_localhost_from_env,
     frame_untrusted_content,
     sanitize_untrusted_text,
     validate_out_dir,
@@ -89,6 +88,12 @@ def _configure_windows_runtime() -> None:
                 reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def _sanitize_single_line(text: str | None) -> str:
+    """Sanitize untrusted text and collapse newlines/whitespace into a single line."""
+    cleaned = sanitize_untrusted_text(text)
+    return " ".join(cleaned.split())
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -200,14 +205,15 @@ async def run_headless_audit(
     if viewport not in ("desktop", "mobile"):
         raise ValueError(f"Unsupported viewport: {viewport!r}. Expected 'desktop' or 'mobile'.")
 
-    validated_url = validate_target_url(url, allow_localhost=allow_localhost)
+    effective_allow_localhost = bool(allow_localhost)
+    validated_url = validate_target_url(url, allow_localhost=effective_allow_localhost)
     resolved_out_dir = validate_out_dir(out_dir) if out_dir is not None else None
 
     crawl_result = await crawl_page(
         url=validated_url,
         viewport=viewport,
         on_progress=on_progress,
-        allow_localhost=allow_localhost,
+        allow_localhost=effective_allow_localhost,
     )
 
     if fast:
@@ -284,11 +290,12 @@ async def run_headless_audit(
     ]
     issue_counts = _count_issues(vision_result.issues)
 
-    page_title = sanitize_untrusted_text(
+    safe_final_url = _sanitize_single_line(crawl_result.final_url) or validated_url
+    page_title = _sanitize_single_line(
         standards_result.open_graph.page_title
         or standards_result.facts.product_name
         or standards_result.facts.site_name
-        or crawl_result.final_url
+        or safe_final_url
     )
 
     written_files: dict[str, str] = {}
@@ -310,8 +317,8 @@ async def run_headless_audit(
         }
 
     report: dict[str, Any] = {
-        "url": validated_url,
-        "final_url": crawl_result.final_url,
+        "url": _sanitize_single_line(validated_url),
+        "final_url": safe_final_url,
         "title": page_title,
         "viewport": viewport,
         "mode": "fast" if fast else "vision",
@@ -385,8 +392,8 @@ def build_compact_summary(report: dict[str, Any]) -> dict[str, Any]:
     ]
     file_names = [Path(p).name for p in report.get("files", {}).values()]
     return {
-        "url": report["url"],
-        "final_url": report["final_url"],
+        "url": _sanitize_single_line(report["url"]),
+        "final_url": _sanitize_single_line(report["final_url"]),
         "title": _truncate(report.get("title", ""), _SUMMARY_TITLE_LIMIT),
         "viewport": report["viewport"],
         "mode": report["mode"],
@@ -418,16 +425,17 @@ def format_summary_markdown(report: dict[str, Any]) -> str:
     summary = build_compact_summary(report)
     scores = summary["scores"]
     counts = summary["issue_counts"]
-    title = summary["title"] or summary["final_url"]
+    safe_final_url = _sanitize_single_line(summary["final_url"])
+    title = _sanitize_single_line(summary["title"]) or safe_final_url
     blocked_text = (
-        f"yes ({summary['blocked_reason']})" if summary["blocked"] else "no"
+        f"yes ({_sanitize_single_line(summary['blocked_reason'])})" if summary["blocked"] else "no"
     )
     files_str = ", ".join(f"`{name}`" for name in summary["files"]) or "none"
 
     lines = [
         f"# AgentView Audit: {title}",
         "",
-        f"- **URL**: {summary['final_url']}",
+        f"- **URL**: {safe_final_url}",
         f"- **Viewport / Mode**: {summary['viewport']} / {summary['mode']}",
         f"- **Blocked**: {blocked_text}",
         (
@@ -446,9 +454,9 @@ def format_summary_markdown(report: dict[str, Any]) -> str:
     if summary["top_issues"]:
         lines.extend(["", "## Top Issues"])
         for item in summary["top_issues"]:
-            lines.append(
-                f"- **[{item['severity']}] {item['category']}**: {item['description']}"
-            )
+            safe_category = _sanitize_single_line(item["category"])
+            safe_desc = _sanitize_single_line(item["description"])
+            lines.append(f"- **[{item['severity']}] {safe_category}**: {safe_desc}")
     else:
         lines.extend(["", "## Top Issues", "- None detected."])
 
@@ -518,7 +526,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_VALIDATION_ERROR
 
     fast_mode = not bool(args.vision)
-    effective_allow_localhost = bool(args.allow_localhost or allow_localhost_from_env())
+    effective_allow_localhost = bool(args.allow_localhost)
 
     try:
         validate_target_url(args.url, allow_localhost=effective_allow_localhost)

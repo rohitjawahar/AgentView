@@ -11,6 +11,7 @@ from app.services.standards import StandardsAuditResult
 
 MISSING_FIELD_PLACEHOLDER = "[Missing on page - add manually]"
 _SECTION_ORDER = ("Product & Pricing", "Documentation", "Key Pages", "Product & Overview")
+_MAX_URL_LENGTH = 512
 
 
 def _or_missing(value: str | None) -> str:
@@ -18,9 +19,32 @@ def _or_missing(value: str | None) -> str:
     return cleaned or MISSING_FIELD_PLACEHOLDER
 
 
+def _sanitize_url(url: str | None) -> str:
+    cleaned = sanitize_untrusted_text(url)
+    single_line = " ".join(cleaned.splitlines()).strip()
+    return single_line[:_MAX_URL_LENGTH]
+
+
+def _escape_md_link_title(title: str) -> str:
+    single_line = " ".join(title.splitlines()).strip()
+    return single_line.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _escape_md_link_url(url: str) -> str:
+    return (
+        url.replace("(", "%28")
+        .replace(")", "%29")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+        .replace(" ", "%20")
+        .replace("\t", "%09")
+    )
+
+
 def generate_llms_txt(standards: StandardsAuditResult) -> str:
     """Generate a spec-compliant /llms.txt document following llmstxt.org format."""
     facts = standards.facts
+    safe_url = _escape_md_link_url(_sanitize_url(facts.url))
     safe_prices = [p for p in (sanitize_untrusted_text(s) for s in facts.pricing_signals) if p]
     safe_brand = sanitize_untrusted_text(facts.brand)
     lines = [
@@ -28,7 +52,7 @@ def generate_llms_txt(standards: StandardsAuditResult) -> str:
         "",
         f"> {_or_missing(facts.description)}",
         "",
-        f"- Canonical URL: {facts.url}",
+        f"- Canonical URL: {safe_url or MISSING_FIELD_PLACEHOLDER}",
         f"- Pricing: {', '.join(safe_prices) if safe_prices else MISSING_FIELD_PLACEHOLDER}",
     ]
     if safe_brand:
@@ -37,13 +61,16 @@ def generate_llms_txt(standards: StandardsAuditResult) -> str:
 
     grouped: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for link in facts.key_links:
-        safe_title = sanitize_untrusted_text(link.title)
-        if safe_title:
-            grouped[link.section].append((safe_title, link.url))
+        safe_title = _escape_md_link_title(sanitize_untrusted_text(link.title))
+        safe_link_url = _escape_md_link_url(_sanitize_url(link.url))
+        safe_section = " ".join(sanitize_untrusted_text(link.section).splitlines()).strip() or "Key Pages"
+        if safe_title and safe_link_url:
+            grouped[safe_section].append((safe_title, safe_link_url))
     if not grouped:
-        grouped["Product & Overview"].append(
-            (_or_missing(facts.product_name or facts.site_name) if (facts.product_name or facts.site_name) else "Audited Page", facts.url)
+        fallback_title = _escape_md_link_title(
+            sanitize_untrusted_text(facts.product_name or facts.site_name) or "Audited Page"
         )
+        grouped["Product & Overview"].append((fallback_title, safe_url))
 
     ordered = [s for s in _SECTION_ORDER if s in grouped] + [s for s in grouped if s not in _SECTION_ORDER]
     for section in ordered:
@@ -60,10 +87,11 @@ def generate_llms_txt(standards: StandardsAuditResult) -> str:
 def generate_markdown_mirror(standards: StandardsAuditResult) -> str:
     """Generate a clean, distraction-free Markdown mirror of extracted product facts."""
     facts = standards.facts
+    safe_url = _escape_md_link_url(_sanitize_url(facts.url))
     lines = [
         f"# {_or_missing(facts.product_name or facts.site_name)}",
         "",
-        f"Source: {facts.url}",
+        f"Source: {safe_url or MISSING_FIELD_PLACEHOLDER}",
         "",
         "## Value Proposition",
         "",
@@ -98,12 +126,13 @@ def generate_markdown_mirror(standards: StandardsAuditResult) -> str:
 def generate_json_ld_product(standards: StandardsAuditResult) -> str:
     """Generate a valid schema.org Product or SoftwareApplication JSON-LD snippet."""
     facts = standards.facts
+    safe_url = _sanitize_url(facts.url)
     payload: dict[str, object] = {
         "@context": "https://schema.org",
         "@type": facts.schema_type,
         "name": _or_missing(facts.product_name),
         "description": _or_missing(facts.description),
-        "url": facts.url,
+        "url": safe_url,
         "image": _or_missing(facts.image_url),
     }
 
@@ -119,12 +148,17 @@ def generate_json_ld_product(standards: StandardsAuditResult) -> str:
 
     payload["offers"] = {
         "@type": "Offer",
-        "url": facts.url,
+        "url": safe_url,
         "price": _or_missing(facts.price),
         "priceCurrency": _or_missing(facts.price_currency),
         "availability": _or_missing(facts.availability),
     }
-    return json.dumps(payload, indent=2, ensure_ascii=False)
+    raw_json = json.dumps(payload, indent=2, ensure_ascii=False)
+    return (
+        raw_json.replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
 
 
 def generate_agent_artifacts(standards: StandardsAuditResult) -> AgentArtifacts:

@@ -14,6 +14,7 @@ import numpy as np
 
 from app.schemas import VisualIssue
 from app.services.crawler import DOMElementBox, detect_bot_block
+from app.services.security import sanitize_untrusted_text
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,24 @@ SEVERITY_COLORS_BGR: dict[Literal["P0", "P1", "P2"], tuple[int, int, int]] = {
     "P2": (246, 130, 59),  # Blue
 }
 SEVERITY_PENALTIES: dict[Literal["P0", "P1", "P2"], int] = {"P0": 22, "P1": 9, "P2": 4}
+_ALLOWED_FALLBACK_TAGS = frozenset(
+    {"a", "button", "input", "select", "textarea", "div", "span", "label", "img", "dialog", "summary"}
+)
+
+
+def _safe_single_line(text: str | None) -> str:
+    return " ".join(sanitize_untrusted_text(text).splitlines()).strip()
+
+
+def _safe_element_label(el: DOMElementBox) -> str:
+    text = _safe_single_line(el.text)
+    if text:
+        return text
+    aria = _safe_single_line(el.aria_label)
+    if aria:
+        return aria
+    tag = (el.tag or "").strip().lower()
+    return f"<{tag}>" if tag in _ALLOWED_FALLBACK_TAGS else "element"
 
 
 @dataclass
@@ -170,7 +189,8 @@ def detect_ocr_regions(image_bgr: np.ndarray, min_confidence: float = 0.25) -> l
 
     regions: list[OCRRegion] = []
     for quad, text, conf in raw_results:
-        cleaned, confidence = str(text).strip(), float(conf)
+        cleaned = _safe_single_line(str(text))
+        confidence = float(conf)
         if not cleaned or confidence < min_confidence:
             continue
         xs = [int(round(pt[0])) for pt in quad]
@@ -297,7 +317,7 @@ class FastVisionAuditProvider(VisionAuditProvider):
                 default=(0.0, 0.0),
             )
             if best[0] > OCCLUSION_OVERLAP_THRESHOLD:
-                label = target.text or target.aria_label or f"<{target.tag}>"
+                label = _safe_element_label(target)
                 issues.append(
                     VisualIssue(
                         severity="P0",
@@ -314,7 +334,8 @@ class FastVisionAuditProvider(VisionAuditProvider):
         checked_contrast_boxes: list[list[int]] = []
         for el in interactive:
             _, _, w, h = el.bbox
-            label = el.text or el.aria_label or f"<{el.tag}>"
+            label = _safe_element_label(el)
+            safe_aria = _safe_single_line(el.aria_label)
 
             if w < MIN_CLICK_TARGET_PX or h < MIN_CLICK_TARGET_PX:
                 sev: Literal["P1", "P2"] = "P1" if (w < 24 or h < 24 or el.element_type in {"button", "input"}) else "P2"
@@ -352,11 +373,11 @@ class FastVisionAuditProvider(VisionAuditProvider):
                 note = " (salient icon contour detected)" if has_contour else ""
                 issues.append(
                     VisualIssue(
-                        severity="P2" if el.aria_label else "P1",
+                        severity="P2" if safe_aria else "P1",
                         category="unlabeled_icon_button",
                         description=(
                             f"Icon-only button has zero visible OCR text{note}"
-                            + (f"; DOM aria-label '{el.aria_label}' exists." if el.aria_label else " and no aria-label.")
+                            + (f"; DOM aria-label '{safe_aria}' exists." if safe_aria else " and no aria-label.")
                         ),
                         bbox=list(el.bbox),
                     )
@@ -372,11 +393,12 @@ class FastVisionAuditProvider(VisionAuditProvider):
             cx, cy, cw, ch = clamped
             ratio = estimate_wcag_contrast_ratio(image_bgr[cy : cy + ch, cx : cx + cw])
             if ratio < WCAG_MIN_CONTRAST_RATIO:
+                safe_ocr_text = _safe_single_line(ocr.text) or "text"
                 issues.append(
                     VisualIssue(
                         severity="P1" if ratio < 3.0 else "P2",
                         category="low_contrast",
-                        description=f"Low contrast text '{ocr.text}' ({ratio:.2f}:1 < 4.5:1 WCAG).",
+                        description=f"Low contrast text '{safe_ocr_text}' ({ratio:.2f}:1 < 4.5:1 WCAG).",
                         bbox=clamped,
                     )
                 )

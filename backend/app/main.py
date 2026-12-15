@@ -15,7 +15,12 @@ from app.schemas import AuditRequest, AuditResponse
 from app.services.crawler import ProgressCallback, crawl_page
 from app.services.generator import generate_agent_artifacts
 from app.services.scorer import score_audit
-from app.services.security import SecurityError, allow_localhost_from_env, validate_target_url
+from app.services.security import (
+    SecurityError,
+    allow_localhost_from_env,
+    sanitize_untrusted_text,
+    validate_target_url,
+)
 from app.services.standards import analyze_standards
 from app.services.vision_audit import run_vision_audit
 
@@ -110,6 +115,15 @@ async def _run_audit_pipeline(
     )
 
     original_image_base64 = base64.b64encode(crawl_result.screenshot_bytes).decode("ascii")
+    sanitized_issues = [
+        issue.model_copy(
+            update={
+                "description": sanitize_untrusted_text(issue.description)
+                or "Visual legibility issue detected."
+            }
+        )
+        for issue in vision_result.issues
+    ]
 
     return AuditResponse(
         overall_score=scores.overall_score,
@@ -117,7 +131,7 @@ async def _run_audit_pipeline(
         comprehension_score=scores.comprehension_score,
         original_image_base64=original_image_base64,
         annotated_image_base64=vision_result.annotated_image_base64,
-        issues=vision_result.issues,
+        issues=sanitized_issues,
         artifacts=artifacts,
     )
 
@@ -159,6 +173,10 @@ async def audit_url_stream(
 ) -> StreamingResponse:
     """Stream live audit progress frames and final AuditResponse via Server-Sent Events."""
     target_url = str(url)
+    try:
+        validate_target_url(target_url, allow_localhost=allow_localhost_from_env())
+    except SecurityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async def event_generator():
         loop = asyncio.get_running_loop()

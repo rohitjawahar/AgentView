@@ -305,7 +305,12 @@ def _extract_facts(
         if isinstance(raw_img, dict) and isinstance(raw_img.get("url"), str)
         else None
     )
-    image_url = urljoin(url, ld_img or og.og_image) if (ld_img or og.og_image) else None
+    raw_image_candidate = (ld_img or og.og_image or "").strip()
+    if raw_image_candidate:
+        candidate = urljoin(url, raw_image_candidate)
+        image_url = candidate if urlparse(candidate).scheme.lower() in {"http", "https"} else None
+    else:
+        image_url = None
 
     raw_brand = prod.get("brand")
     brand = (

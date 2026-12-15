@@ -70,7 +70,6 @@ async def audit_url(
     url: str,
     viewport: str = "desktop",
     fast: bool = True,
-    allow_localhost: bool = False,
 ) -> dict[str, Any]:
     """Audit a web page for AI vision-agent legibility and LLM comprehension.
 
@@ -80,7 +79,7 @@ async def audit_url(
     if viewport not in VALID_VIEWPORTS:
         raise ValueError(f"Invalid viewport {viewport!r}; expected one of {VALID_VIEWPORTS}.")
 
-    effective_allow_localhost = bool(allow_localhost) or allow_localhost_from_env()
+    effective_allow_localhost = allow_localhost_from_env()
     validated_url = validate_target_url(url, allow_localhost=effective_allow_localhost)
     typed_viewport = cast(Literal["desktop", "mobile"], viewport)
 
@@ -137,7 +136,7 @@ async def audit_url(
     ]
 
     return {
-        "url": crawl_result.final_url,
+        "url": _truncate(crawl_result.final_url, 512).replace("\n", " "),
         "viewport": typed_viewport,
         "overall_score": scores.overall_score,
         "visual_score": scores.visual_score,

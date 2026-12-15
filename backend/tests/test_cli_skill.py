@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import os
 import re
@@ -394,7 +395,10 @@ def test_cli_exit_code_3_on_unreachable_target(tmp_path: Path) -> None:
     assert "Audit failed" in stderr_text
 
 
-def test_mcp_server_imports_cleanly_and_audits_fixture(cli_fixture_url: str) -> None:
+def test_mcp_server_imports_cleanly_and_audits_fixture(
+    cli_fixture_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from app.services.security import SecurityError
 
     mcp_mod = importlib.import_module("scripts.mcp_server")
@@ -402,16 +406,25 @@ def test_mcp_server_imports_cleanly_and_audits_fixture(cli_fixture_url: str) -> 
     assert callable(mcp_mod.create_server)
     assert callable(mcp_mod.main)
 
+    # allow_localhost must NOT be exposed as an LLM-controllable MCP tool parameter
+    assert "allow_localhost" not in inspect.signature(mcp_mod.audit_url).parameters
+
     # SSRF URL must raise SecurityError even in MCP tool
     with pytest.raises(SecurityError):
         asyncio.run(mcp_mod.audit_url("http://169.254.169.254/latest/meta-data/"))
 
+    # Localhost must be blocked when AGENTVIEW_ALLOW_LOCALHOST is unset
+    monkeypatch.delenv("AGENTVIEW_ALLOW_LOCALHOST", raising=False)
+    with pytest.raises(SecurityError):
+        asyncio.run(mcp_mod.audit_url(f"{cli_fixture_url}/", viewport="desktop", fast=True))
+
+    # Enabling AGENTVIEW_ALLOW_LOCALHOST permits the localhost fixture audit cleanly
+    monkeypatch.setenv("AGENTVIEW_ALLOW_LOCALHOST", "1")
     result = asyncio.run(
         mcp_mod.audit_url(
             f"{cli_fixture_url}/",
             viewport="desktop",
             fast=True,
-            allow_localhost=True,
         )
     )
     serialized = json.dumps(result, ensure_ascii=False)
