@@ -19,7 +19,11 @@ overall_score = round(0.5 * visual_score + 0.5 * comprehension_score)   # clampe
 
 ## 1. Visual Legibility Score (50% Weight)
 
-Starts at `100` and deducts a fixed penalty per detected visual issue, clamped to `0–100`:
+Starts at `100` and deducts a fixed penalty per detected visual issue, clamped to `0–100` (**no per-category penalty caps** in `backend/app/services/vision_audit.py`):
+
+```text
+visual_score = max(0, min(100, 100 - sum(SEVERITY_PENALTIES[i.severity] for i in issues)))
+```
 
 | Severity | Penalty | Annotation Color | Typical Meaning |
 | :---: | :---: | :--- | :--- |
@@ -27,29 +31,40 @@ Starts at `100` and deducts a fixed penalty per detected visual issue, clamped t
 | **P1** | `-9` pts | Amber | High-impact legibility or clickability failure |
 | **P2** | `-4` pts | Blue | Moderate ergonomic or visual-labeling gap |
 
+### DOM Scan Window & Inclusion/Exclusion Rules (`crawler.py`)
+
+- **Viewport & Height Cap**: `desktop` = `1440×900`, `mobile` = `390×844`; bounding boxes are clamped to `x ∈ [0, vw]` and `y ∈ [0, min(scrollHeight, 3600)]` (`MAX_FULL_PAGE_HEIGHT = 3600`). Elements completely outside `[0..vw, 0..3600]` (e.g., footers below `3600px`) are excluded.
+- **Interactive Selector**: `button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [onclick]`.
+- **Visibility Exclusion**: Ancestor walk skips any element where self or an ancestor has `display: none`, `visibility: hidden | collapse`, or `opacity <= 0.05`, or whose clamped bounding box has `w <= 0` or `h <= 0`.
+- **Element-Type Mapping**:
+  - `link`: `<a>` or `[role="link"]`.
+  - `input`: `<select>`, `<textarea>`, or `<input>` whose `type` is not `button`, `submit`, or `reset`.
+  - `button`: All other matched elements (`<button>`, `[role="button"]`, `[onclick]`, `<input type="button|submit|reset">`).
+- **Inline / Nav / Footer Links**: `crawler.py` does **not** filter out inline prose or `<nav>`/`<footer>` `a[href]` links if they are visible and fall within `y <= 3600px`.
+
 ### Visual Checks & Exact Thresholds
 
 1. **Bot / WAF Block (`agent_blocked`) — P0 (forces score to `0`)**
    - Triggered by HTTP `403`, `429`, or `503`, or known challenge/denial text in `<title>` / body.
    - Vision agents cannot render or interact with the page at all.
 2. **Visual Occlusion (`visual_occlusion`) — P0 (`-22` pts)**
-   - Targets: Primary CTAs (`is_primary_cta`) and `button` elements.
-   - Triggered when a visible non-containing overlay (`position: fixed|sticky`, `role="dialog"|"alertdialog"`, `aria-modal="true"`, or high `z-index >= 10` absolute modal/cookie/banner overlay of size `>= 80x36px`) with `overlay.z_index >= target.z_index` covers **> 20%** (`> 0.20`) of the target's bounding box area.
+   - Targets: Primary CTAs (`is_primary_cta` — `button`, `input[type="submit"]`, or matching CTA text/class) and `button` elements.
+   - Triggered when a visible non-containing overlay (`position: fixed|sticky`, `role="dialog"|"alertdialog"`, `aria-modal="true"`, or `position: absolute` with modal/cookie/banner id/class and `z-index >= 10`, sized `>= 80×36px`, excluding non-dialog transparent wrappers covering `>= 95%` of viewport) with `overlay.z_index >= target.z_index` covers **> 20%** (`> 0.20`) of the target's bounding box area.
 3. **Tiny Click Targets (`tiny_click_target`) — P1 (`-9` pts) or P2 (`-4` pts)**
-   - Targets: All visible interactive elements (`button`, `link`, `input`).
+   - Targets: All visible interactive elements (`button`, `link`, `input`) inside `y <= 3600px` (no inter-target crowding check and no inline-link exclusion).
    - Triggered when `width < 32px` OR `height < 32px`.
    - **P1** if `width < 24px` OR `height < 24px` OR `element_type` is `button` or `input`.
    - **P2** if `element_type` is `link` with both dimensions `>= 24px` and at least one `< 32px`.
 4. **Low Contrast (`low_contrast`) — P1 (`-9` pts) or P2 (`-4` pts)**
-   - Estimated WCAG 2.1 contrast ratio computed via Otsu luminance split (80th-percentile light vs 20th-percentile dark relative luminance) on cropped boxes `>= 8x8px`.
+   - Estimated WCAG 2.1 contrast ratio computed via Otsu luminance split (80th-percentile light vs 20th-percentile dark relative luminance, inset by up to `2px` when `w >= 12` and `h >= 12`) on cropped boxes `>= 8×8px`.
    - Threshold: **`< 4.5:1`**.
-   - Interactive elements (with DOM text or overlapping OCR text) below `4.5:1`: **P1**.
-   - Standalone OCR text regions (in `--vision` mode) not already covered by an interactive box: **P1** if `< 3.0:1`, **P2** if `3.0:1 <= ratio < 4.5:1`.
+   - Interactive elements (with non-empty DOM text or overlapping OCR text) below `4.5:1`: **P1**.
+   - Standalone OCR text regions (`--vision` / API EasyOCR) not already overlapping a checked interactive box (`IoU >= 0.30` or box overlap): **P1** if `< 3.0:1`, **P2** if `3.0:1 <= ratio < 4.5:1`.
 5. **Unlabeled Icon Buttons (`unlabeled_icon_button`) — P1 (`-9` pts) or P2 (`-4` pts)**
-   - Targets: `button` elements `>= 12x12px` with zero overlapping visible OCR text (cross-checked against OpenCV Canny UI contours, IoU `>= 0.15`).
+   - Targets: `button` elements ONLY (never `link` or `input`) sized `>= 12×12px` with zero overlapping visible OCR text (cross-checked against OpenCV Canny UI contours, IoU `>= 0.15`).
    - **P1** if missing both visible text and DOM `aria-label` / `title`.
    - **P2** if DOM `aria-label` / `title` exists (accessible to DOM/screen-reader agents, but visually unlabeled for pixel-only vision agents).
-   - *Mode note*: In `--fast` mode, EasyOCR is skipped (`ocr_regions = []`), keeping runs fast and PyTorch-free while still evaluating DOM geometry, occlusion, interactive contrast, and unlabeled buttons. Pass `--vision` to enable EasyOCR text-region detection.
+   - *Mode note*: In `--fast` CLI mode (`scripts/run_audit.py`), EasyOCR is skipped and visible interactive DOM element text boxes are passed as `ocr_regions` (so buttons with visible DOM text are treated as labeled, while standalone non-interactive body text is not contrast-checked). Pass `--vision` to enable EasyOCR text-region detection.
 
 ---
 
