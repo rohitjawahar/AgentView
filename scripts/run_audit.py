@@ -36,6 +36,8 @@ from app.services.crawler import (  # noqa: E402
     DOMElementBox,
     ProgressCallback,
     ViewportName,
+    build_cls_issue,
+    classify_cls,
     crawl_page,
 )
 from app.services.generator import generate_agent_artifacts  # noqa: E402
@@ -193,6 +195,35 @@ def _count_issues(issues: Sequence[VisualIssue]) -> dict[str, int]:
     return counts
 
 
+def _format_cls_summary(cls_value: Any, cls_rating: Any) -> str:
+    """Format a compact single-line CLS summary string."""
+    if isinstance(cls_value, (int, float)) and not isinstance(cls_value, bool):
+        rating = (
+            _sanitize_single_line(str(cls_rating))
+            if cls_rating
+            else (classify_cls(float(cls_value)) or "unknown")
+        )
+        return f"CLS: {float(cls_value):.3f} ({rating})"
+    return "CLS: n/a"
+
+
+def _format_a11y_summary(a11y_data: Any) -> str:
+    """Format a compact single-line axe-core summary string."""
+    if not isinstance(a11y_data, dict):
+        return "axe-core: n/a"
+    err = a11y_data.get("error")
+    if err:
+        safe_err = _truncate(_sanitize_single_line(str(err)), 80)
+        return f"axe-core: error ({safe_err})"
+    total = a11y_data.get("total_violations", 0)
+    try:
+        total_int = int(total)
+    except (TypeError, ValueError):
+        total_int = 0
+    noun = "violation" if total_int == 1 else "violations"
+    return f"axe-core: {total_int} {noun}"
+
+
 async def run_headless_audit(
     url: str,
     viewport: ViewportName = "desktop",
@@ -200,6 +231,7 @@ async def run_headless_audit(
     allow_localhost: bool = False,
     out_dir: str | Path | None = None,
     on_progress: ProgressCallback | None = None,
+    include_a11y: bool = False,
 ) -> dict[str, Any]:
     """Run an end-to-end headless AgentView audit and optionally write all 6 output files."""
     if viewport not in ("desktop", "mobile"):
@@ -214,6 +246,7 @@ async def run_headless_audit(
         viewport=viewport,
         on_progress=on_progress,
         allow_localhost=effective_allow_localhost,
+        include_a11y=bool(include_a11y),
     )
 
     if fast:
@@ -282,6 +315,9 @@ async def run_headless_audit(
     combined_issues = list(vision_result.issues)
     if not is_blocked:
         combined_issues.extend(standards_result.consistency_issues)
+        cls_issue = build_cls_issue(crawl_result.cls)
+        if cls_issue is not None:
+            combined_issues.append(cls_issue)
     severity_order = {"P0": 0, "P1": 1, "P2": 2}
     combined_issues.sort(key=lambda issue: (severity_order.get(issue.severity, 3), issue.category))
 
@@ -322,6 +358,7 @@ async def run_headless_audit(
             "product_schema_json": str(schema_path),
         }
 
+    cls_rating = classify_cls(crawl_result.cls)
     report: dict[str, Any] = {
         "url": _sanitize_single_line(validated_url),
         "final_url": safe_final_url,
@@ -331,6 +368,10 @@ async def run_headless_audit(
         "status_code": crawl_result.status_code,
         "blocked": is_blocked,
         "blocked_reason": sanitize_untrusted_text(blocked_reason) if blocked_reason else None,
+        "crawl": {
+            "cls": crawl_result.cls,
+            "cls_rating": cls_rating,
+        },
         "scores": {
             "overall": scores.overall_score,
             "visual": scores.visual_score,
@@ -359,6 +400,8 @@ async def run_headless_audit(
         "out_dir": str(resolved_out_dir) if resolved_out_dir is not None else None,
         "files": written_files,
     }
+    if include_a11y:
+        report["a11y"] = crawl_result.a11y_result
 
     if resolved_out_dir is not None:
         (resolved_out_dir / "original.png").write_bytes(crawl_result.screenshot_bytes)
@@ -397,7 +440,11 @@ def build_compact_summary(report: dict[str, Any]) -> dict[str, Any]:
         for item in report.get("issues", [])[:_SUMMARY_MAX_ISSUES]
     ]
     file_names = [Path(p).name for p in report.get("files", {}).values()]
-    return {
+    crawl_meta = report.get("crawl") if isinstance(report.get("crawl"), dict) else {}
+    cls_value = crawl_meta.get("cls")
+    cls_rating = crawl_meta.get("cls_rating")
+
+    summary: dict[str, Any] = {
         "url": _sanitize_single_line(report["url"]),
         "final_url": _sanitize_single_line(report["final_url"]),
         "title": _truncate(report.get("title", ""), _SUMMARY_TITLE_LIMIT),
@@ -414,11 +461,17 @@ def build_compact_summary(report: dict[str, Any]) -> dict[str, Any]:
             "visual": report["scores"]["visual"],
             "comprehension": report["scores"]["comprehension"],
         },
+        "cls": cls_value,
+        "cls_rating": cls_rating,
+        "cls_summary": _format_cls_summary(cls_value, cls_rating),
         "issue_counts": report["issue_counts"],
         "top_issues": top_issues,
         "out_dir": report.get("out_dir"),
         "files": file_names,
     }
+    if "a11y" in report:
+        summary["a11y_summary"] = _format_a11y_summary(report.get("a11y"))
+    return summary
 
 
 def format_summary_json(report: dict[str, Any]) -> str:
@@ -452,7 +505,10 @@ def format_summary_markdown(report: dict[str, Any]) -> str:
             f"- **Issues**: {counts['total']} total "
             f"(P0: {counts['P0']}, P1: {counts['P1']}, P2: {counts['P2']})"
         ),
+        f"- **Layout Stability**: {summary['cls_summary']}",
     ]
+    if "a11y_summary" in summary:
+        lines.append(f"- **Accessibility**: {summary['a11y_summary']}")
     if summary.get("out_dir"):
         lines.append(f"- **Output Directory**: `{summary['out_dir']}`")
     lines.append(f"- **Files**: {files_str}")
@@ -498,6 +554,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--vision",
         action="store_true",
         help="Enable EasyOCR vision auditing (requires optional [ocr] dependencies).",
+    )
+    audit_parser.add_argument(
+        "--a11y",
+        action="store_true",
+        default=False,
+        help="Run optional offline axe-core accessibility audit (off by default).",
     )
     audit_parser.add_argument(
         "--allow-localhost",
@@ -554,6 +616,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fast=fast_mode,
                 allow_localhost=effective_allow_localhost,
                 out_dir=args.out_dir,
+                include_a11y=bool(args.a11y),
             )
         )
     except (SecurityError, ValueError) as exc:

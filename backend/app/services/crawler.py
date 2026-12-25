@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from playwright.sync_api import (
     sync_playwright,
 )
 
+from app.schemas import VisualIssue
 from app.services.security import (
     DEFAULT_CRAWL_TIMEOUT_SECONDS,
     DEFAULT_MAX_REDIRECTS,
@@ -49,6 +51,9 @@ DEFAULT_NETWORKIDLE_TIMEOUT_MS = 3_000
 DEFAULT_CRAWL_TIMEOUT_MS = int(DEFAULT_CRAWL_TIMEOUT_SECONDS * 1000)
 MAX_FULL_PAGE_HEIGHT = 3600
 SCROLL_STEP_DELAY_MS = 250
+CLS_SETTLE_WAIT_MS = 300
+CLS_GOOD_THRESHOLD = 0.10
+CLS_POOR_THRESHOLD = 0.25
 
 BLOCKED_HTTP_STATUSES = frozenset({403, 429, 503})
 BOT_BLOCK_SIGNATURES: tuple[str, ...] = (
@@ -105,6 +110,62 @@ class CrawlResult:
     llms_txt_exists: bool = False
     llms_txt_content: str | None = None
     networkidle_timed_out: bool = False
+    cls: float | None = None
+    a11y_result: dict[str, Any] | None = None
+
+
+def _normalize_cls(raw_value: Any) -> float | None:
+    """Convert raw JS CLS value to a finite non-negative float rounded to 4 decimals, or None."""
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
+        return None
+    value = float(raw_value)
+    if not math.isfinite(value) or value < 0:
+        return None
+    return round(value, 4)
+
+
+def classify_cls(
+    cls_value: float | None,
+) -> Literal["good", "needs-improvement", "poor"] | None:
+    """Classify a CLS value using Core Web Vitals thresholds."""
+    if cls_value is None or isinstance(cls_value, bool):
+        return None
+    value = float(cls_value)
+    if not math.isfinite(value):
+        return None
+    if value <= CLS_GOOD_THRESHOLD:
+        return "good"
+    if value <= CLS_POOR_THRESHOLD:
+        return "needs-improvement"
+    return "poor"
+
+
+def build_cls_issue(cls_value: float | None) -> VisualIssue | None:
+    """Build at most one informational layout_shift VisualIssue for elevated CLS (> 0.10)."""
+    rating = classify_cls(cls_value)
+    if rating is None or rating == "good":
+        return None
+    assert cls_value is not None
+    value = float(cls_value)
+    if rating == "poor":
+        return VisualIssue(
+            severity="P1",
+            category="layout_shift",
+            description=(
+                f"Cumulative Layout Shift (CLS) is {value:.3f} (poor; threshold <= 0.10). "
+                "Significant unexpected layout shifts during page load can misalign click targets for vision-based agents."
+            ),
+            bbox=[0, 0, 0, 0],
+        )
+    return VisualIssue(
+        severity="P2",
+        category="layout_shift",
+        description=(
+            f"Cumulative Layout Shift (CLS) is {value:.3f} (needs-improvement; threshold <= 0.10). "
+            "Moderate unexpected layout shifts during page load may affect click target stability for vision-based agents."
+        ),
+        bbox=[0, 0, 0, 0],
+    )
 
 
 def detect_bot_block(status_code: int | None, html: str | None = None) -> str | None:
@@ -154,6 +215,51 @@ def _cap_html_size(html: str, max_bytes: int = MAX_HTML_BYTES) -> str:
 def _emit_progress(on_progress: ProgressCallback | None, payload: dict[str, Any]) -> None:
     if on_progress is not None:
         on_progress(payload)
+
+
+_CLS_INIT_SCRIPT = """
+(() => {
+  window.__agentview_cls = null;
+  try {
+    if (
+      typeof PerformanceObserver === 'undefined' ||
+      !Array.isArray(PerformanceObserver.supportedEntryTypes) ||
+      !PerformanceObserver.supportedEntryTypes.includes('layout-shift')
+    ) {
+      return;
+    }
+    window.__agentview_cls = 0;
+    const recordEntries = (entries) => {
+      for (const entry of entries) {
+        if (!entry.hadRecentInput && typeof entry.value === 'number' && Number.isFinite(entry.value)) {
+          window.__agentview_cls += entry.value;
+        }
+      }
+    };
+    const observer = new PerformanceObserver((list) => {
+      recordEntries(list.getEntries());
+    });
+    observer.observe({ type: 'layout-shift', buffered: true });
+    window.__agentview_read_cls = () => {
+      try {
+        recordEntries(observer.takeRecords());
+      } catch (_err) {}
+      return window.__agentview_cls;
+    };
+  } catch (_err) {
+    window.__agentview_cls = null;
+  }
+})();
+"""
+
+_READ_CLS_SCRIPT = """
+() => {
+  if (typeof window.__agentview_read_cls === 'function') {
+    return window.__agentview_read_cls();
+  }
+  return window.__agentview_cls;
+}
+"""
 
 
 _EXTRACT_DOM_SCRIPT = """
@@ -473,12 +579,24 @@ def _crawl_sync(
     networkidle_timeout_ms: int,
     on_progress: ProgressCallback | None,
     allow_localhost: bool,
-) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
+    include_a11y: bool = False,
+) -> tuple[
+    str,
+    int | None,
+    bytes,
+    str,
+    list[dict[str, Any]],
+    bool,
+    float | None,
+    dict[str, Any] | None,
+]:
     """Run Playwright synchronously (used on Windows for uvicorn --reload compatibility)."""
     vp = VIEWPORT_CONFIGS[viewport]
     vp_h = int(vp["height"])
     networkidle_timed_out = False
     status_code: int | None = None
+    cls_value: float | None = None
+    a11y_result: dict[str, Any] | None = None
 
     _emit_progress(on_progress, {"stage": "loading", "percent": 10, "message": f"Launching browser for {url}..."})
 
@@ -496,6 +614,7 @@ def _crawl_sync(
             install_ssrf_route_guard(context, allow_localhost=allow_localhost)
             page = context.new_page()
             page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
+            page.add_init_script(_CLS_INIT_SCRIPT)
 
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=DEFAULT_NAVIGATION_TIMEOUT_MS)
@@ -505,6 +624,13 @@ def _crawl_sync(
                 networkidle_timed_out = True
 
             validate_target_url(page.url or url, allow_localhost=allow_localhost)
+
+            if status_code not in BLOCKED_HTTP_STATUSES:
+                page.wait_for_timeout(CLS_SETTLE_WAIT_MS)
+                try:
+                    cls_value = _normalize_cls(page.evaluate(_READ_CLS_SCRIPT))
+                except Exception:
+                    cls_value = None
 
             if on_progress is not None:
                 first_jpeg = page.screenshot(type="jpeg", quality=60, full_page=False)
@@ -545,13 +671,26 @@ def _crawl_sync(
             raw_png = page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
             raw_elements = page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
+            if include_a11y and status_code not in BLOCKED_HTTP_STATUSES:
+                from app.services.a11y_audit import run_a11y_audit_sync
+
+                a11y_result = run_a11y_audit_sync(page)
             page.evaluate(PRUNE_INVISIBLE_DOM_JS)
             raw_html = _cap_html_size(page.content())
             context.close()
         finally:
             browser.close()
 
-    return final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+    return (
+        final_url,
+        status_code,
+        screenshot_bytes,
+        raw_html,
+        raw_elements,
+        networkidle_timed_out,
+        cls_value,
+        a11y_result,
+    )
 
 
 async def _crawl_async(
@@ -560,12 +699,24 @@ async def _crawl_async(
     networkidle_timeout_ms: int,
     on_progress: ProgressCallback | None,
     allow_localhost: bool,
-) -> tuple[str, int | None, bytes, str, list[dict[str, Any]], bool]:
+    include_a11y: bool = False,
+) -> tuple[
+    str,
+    int | None,
+    bytes,
+    str,
+    list[dict[str, Any]],
+    bool,
+    float | None,
+    dict[str, Any] | None,
+]:
     """Run Playwright asynchronously on non-Windows platforms."""
     vp = VIEWPORT_CONFIGS[viewport]
     vp_h = int(vp["height"])
     networkidle_timed_out = False
     status_code: int | None = None
+    cls_value: float | None = None
+    a11y_result: dict[str, Any] | None = None
 
     _emit_progress(on_progress, {"stage": "loading", "percent": 10, "message": f"Launching browser for {url}..."})
 
@@ -583,6 +734,7 @@ async def _crawl_async(
             await install_ssrf_route_guard(context, allow_localhost=allow_localhost)
             page = await context.new_page()
             page.set_default_timeout(DEFAULT_CRAWL_TIMEOUT_MS)
+            await page.add_init_script(_CLS_INIT_SCRIPT)
 
             try:
                 response = await page.goto(
@@ -596,6 +748,13 @@ async def _crawl_async(
                 networkidle_timed_out = True
 
             validate_target_url(page.url or url, allow_localhost=allow_localhost)
+
+            if status_code not in BLOCKED_HTTP_STATUSES:
+                await page.wait_for_timeout(CLS_SETTLE_WAIT_MS)
+                try:
+                    cls_value = _normalize_cls(await page.evaluate(_READ_CLS_SCRIPT))
+                except Exception:
+                    cls_value = None
 
             if on_progress is not None:
                 first_jpeg = await page.screenshot(type="jpeg", quality=60, full_page=False)
@@ -638,13 +797,26 @@ async def _crawl_async(
             raw_png = await page.screenshot(type="png", full_page=True)
             screenshot_bytes = _crop_png_height(raw_png, MAX_FULL_PAGE_HEIGHT)
             raw_elements = await page.evaluate(_EXTRACT_DOM_SCRIPT, MAX_FULL_PAGE_HEIGHT)
+            if include_a11y and status_code not in BLOCKED_HTTP_STATUSES:
+                from app.services.a11y_audit import run_a11y_audit_async
+
+                a11y_result = await run_a11y_audit_async(page)
             await page.evaluate(PRUNE_INVISIBLE_DOM_JS)
             raw_html = _cap_html_size(await page.content())
             await context.close()
         finally:
             await browser.close()
 
-    return final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out
+    return (
+        final_url,
+        status_code,
+        screenshot_bytes,
+        raw_html,
+        raw_elements,
+        networkidle_timed_out,
+        cls_value,
+        a11y_result,
+    )
 
 
 async def crawl_page(
@@ -653,6 +825,7 @@ async def crawl_page(
     networkidle_timeout_ms: int = DEFAULT_NETWORKIDLE_TIMEOUT_MS,
     on_progress: ProgressCallback | None = None,
     allow_localhost: bool | None = None,
+    include_a11y: bool = False,
 ) -> CrawlResult:
     """Load target URL with Playwright Chromium and collect visual + DOM artifacts."""
     effective_allow_localhost = (
@@ -668,6 +841,7 @@ async def crawl_page(
             networkidle_timeout_ms,
             on_progress,
             effective_allow_localhost,
+            include_a11y,
         )
     else:
         crawl_coro = _crawl_async(
@@ -676,11 +850,19 @@ async def crawl_page(
             networkidle_timeout_ms,
             on_progress,
             effective_allow_localhost,
+            include_a11y,
         )
 
-    final_url, status_code, screenshot_bytes, raw_html, raw_elements, networkidle_timed_out = (
-        await asyncio.wait_for(crawl_coro, timeout=DEFAULT_CRAWL_TIMEOUT_SECONDS)
-    )
+    (
+        final_url,
+        status_code,
+        screenshot_bytes,
+        raw_html,
+        raw_elements,
+        networkidle_timed_out,
+        cls_value,
+        a11y_result,
+    ) = await asyncio.wait_for(crawl_coro, timeout=DEFAULT_CRAWL_TIMEOUT_SECONDS)
 
     sanitized_elements: list[DOMElementBox] = []
     for item in raw_elements:
@@ -723,4 +905,6 @@ async def crawl_page(
         llms_txt_exists=llms_exists,
         llms_txt_content=llms_content,
         networkidle_timed_out=networkidle_timed_out,
+        cls=cls_value,
+        a11y_result=a11y_result,
     )

@@ -17,6 +17,7 @@ dependencies = [
     "Pillow>=10.0.0",
     "mcp>=1.2.0",
     "opencv-python-headless>=4.10.0.84",
+    "axe-playwright-python==0.1.10",
 ]
 
 [project.optional-dependencies]

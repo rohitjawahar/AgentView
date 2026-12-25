@@ -5,6 +5,7 @@ playwright>=1.49.0
 opencv-python-headless>=4.10.0.84
 easyocr>=1.7.2
 beautifulsoup4>=4.12.3
+axe-playwright-python==0.1.10
 
 # Dev / test dependencies
 pytest>=8.3.0

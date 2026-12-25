@@ -119,6 +119,9 @@ AgentView renders pages in headless Chromium, scores visual legibility and struc
 - **Ready-to-Ship Outputs:**
   - Spec-compliant **`llms.txt`**, nonce-framed **`page-mirror.md`**, XSS-escaped **`product-schema.json`**, full **`report.json`**, and **`original.png` / `annotated.png`** screenshots.
   - **1-Click "Copy Engineering Ticket"** Markdown export in the Web Dashboard with prioritized P0/P1/P2 fixes.
+- **Layout Stability & Optional Accessibility (Informational):**
+  - **Native CLS Tracking:** Captures Cumulative Layout Shift (`PerformanceObserver`) on every audit without altering the 50/50 Visual and Comprehension scores.
+  - **Optional Offline `axe-core` Audit (`--a11y`):** Pass `--a11y` to `agentview audit <url>` to include bundled offline WCAG checks in `report.json` and CLI summaries with zero external CDN requests.
 
 ---
 
